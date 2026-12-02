@@ -38,6 +38,9 @@ function fake(steps: Step[] = [], repeat?: Step | ((sessionId: string | undefine
         at: number;
         fetch?: unknown;
         sessionId: string | undefined;
+        /** The model the request went out with: a person's pick replaces it (`switchModel`). */
+        model: Model<Api>;
+        reasoning: SimpleStreamOptions["reasoning"];
         end: (e?: string) => void;
         content: () => void;
     }[] = [];
@@ -73,7 +76,15 @@ function fake(steps: Step[] = [], repeat?: Step | ((sessionId: string | undefine
             const content = () =>
                 stream.push({ type: "text_start", contentIndex: 0, partial: reply() });
 
-            calls.push({ at: Date.now(), fetch: options?.fetch, sessionId, end, content });
+            calls.push({
+                at: Date.now(),
+                fetch: options?.fetch,
+                sessionId,
+                model: m,
+                reasoning: options?.reasoning,
+                end,
+                content,
+            });
 
             if (step !== undefined) {
                 queueMicrotask(async () => {
@@ -699,4 +710,167 @@ test("an adapter that refuses a custom fetch (Google) gets none", async () => {
     await ask(rt);
     assert.equal(rt.calls[0]!.fetch, undefined);
     assert.equal(typeof rt.calls[1]!.fetch, "function");
+});
+
+test("a model a person picks while a request waits goes on with it, and the gate stays for the others", async () => {
+    const g = gate({
+        conversationOf: (id) => Number(id),
+        tuning: { ...TUNING, backoffMs: [60_000], subscriptionBackoffMs: 60_000 },
+    });
+    const rt = fake([overloaded]);
+    const stop = new AbortController();
+
+    g.install(rt.models);
+
+    const first = ask(rt, "m", "p", { sessionId: "1", signal: stop.signal });
+
+    await until(() => g.waitFor(1) !== undefined);
+
+    const second = ask(rt, "m", "p", { sessionId: "2", signal: stop.signal });
+
+    await until(() => g.waitFor(2) !== undefined);
+
+    const gateBefore = g.gates().find((each) => each.key === "p")!;
+    const otherBefore = g.waitFor(2);
+
+    // The picked model is on another provider: nothing there is limited, so the request goes at once.
+    assert.equal(g.switchModel(1, model("n", "q"), "low"), true);
+    await until(() => rt.calls.length === 2);
+    assert.equal(rt.calls[1]!.model.provider, "q");
+    assert.equal(rt.calls[1]!.model.id, "n");
+    assert.equal(rt.calls[1]!.reasoning, "low", "the level picked with the model");
+
+    assert.equal(g.waitFor(1), undefined, "the picked request left the wait");
+    assert.deepEqual(g.waitFor(2), otherBefore, "the other session waits as it was");
+    assert.deepEqual(
+        g.gates().find((each) => each.key === "p"),
+        gateBefore,
+        "its time and tries stay",
+    );
+    assert.equal(g.retryNow(1), false, "a retry cannot resume the request that switched");
+
+    rt.calls[1]!.end();
+    const result = await first;
+
+    assert.equal(result.stopReason, "stop");
+    assert.equal(result.provider, "q");
+    assert.equal(result.model, "n");
+
+    stop.abort();
+    await second;
+    assert.equal(g.waitFor(2), undefined);
+    g.close();
+});
+
+test("a pick made while the canary is out goes on with the new model, not with another wait", async () => {
+    const g = gate({ conversationOf: (id) => Number(id), tuning: { ...TUNING, backoffMs: [30] } });
+    const rt = fake([overloaded]);
+
+    g.install(rt.models);
+
+    const request = ask(rt, "m", "p", { sessionId: "1" });
+
+    await until(() => g.waitFor(1) !== undefined);
+    // A person presses Retry now: the old model's request goes out.
+    assert.equal(g.retryNow(1), true);
+    await until(() => rt.calls.length === 2);
+    assert.equal(rt.calls[1]!.model.id, "m");
+
+    // They pick another model while it is out, and the try fails again.
+    assert.equal(g.switchModel(1, model("n", "q")), true);
+    rt.calls[1]!.end("529 overloaded_error");
+
+    await until(() => rt.calls.length === 3);
+    assert.equal(rt.calls[2]!.model.provider, "q", "the pick, not a new wait on the old model");
+    rt.calls[2]!.end();
+    assert.equal((await request).stopReason, "stop");
+    g.close();
+});
+
+test("two picks before the request goes send one request, for the last model picked", async () => {
+    const g = gate({ conversationOf: (id) => Number(id) });
+    const rt = fake([overloaded]);
+
+    g.install(rt.models);
+
+    const request = ask(rt, "m", "p", { sessionId: "1" });
+
+    await until(() => g.waitFor(1) !== undefined);
+
+    assert.equal(g.switchModel(1, model("n", "q")), true);
+    assert.equal(g.switchModel(1, model("n2", "r")), true);
+    await until(() => rt.calls.length === 2);
+    await sleep(40);
+    assert.equal(rt.calls.length, 2, "no second request");
+    assert.equal(rt.calls[1]!.model.provider, "r");
+
+    rt.calls[1]!.end();
+    assert.equal((await request).stopReason, "stop");
+    g.close();
+});
+
+test("a limit of the whole sign-in holds the model picked too, as it holds any other request", async () => {
+    const g = gate({ conversationOf: (id) => Number(id) });
+    const rt = fake([{ fail: "429 usage_limit_reached resets_in_seconds: 3600" }]);
+    const stop = new AbortController();
+
+    g.install(rt.models);
+
+    const request = ask(rt, "m", "p", { sessionId: "1", signal: stop.signal });
+
+    await until(() => g.waitFor(1) !== undefined);
+    assert.equal(g.waitFor(1)?.scope, "account");
+
+    assert.equal(g.switchModel(1, model("n", "p"), "off"), true);
+    await sleep(60);
+    assert.equal(rt.calls.length, 1, "no request goes while the sign-in's gate is closed");
+    assert.equal(g.waitFor(1)?.key, "p", "the new model waits at the same gate");
+    assert.equal(rt.calls[0]!.model.id, "m");
+    stop.abort();
+    assert.equal((await request).stopReason, "aborted");
+    g.close();
+});
+
+test("a pick writes nothing that could hold or resume a request after a restart", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "limit-switch-")), "provider-limits.json");
+    const tuning = { ...TUNING, backoffMs: [60_000], subscriptionBackoffMs: 60_000 };
+    const first = gate({ conversationOf: (id) => Number(id), file, tuning });
+    const steps: Step[] = [overloaded];
+    const rt = fake(steps);
+
+    first.install(rt.models);
+
+    const request = ask(rt, "m", "p", { sessionId: "1" });
+
+    await until(() => first.waitFor(1) !== undefined);
+    assert.equal(first.switchModel(1, model("n", "q")), true);
+    await until(() => rt.calls.length === 2);
+    rt.calls[1]!.end();
+    assert.equal((await request).stopReason, "stop");
+
+    const saved = JSON.parse(readFileSync(file, "utf8")) as {
+        gates: { key: string; until: number }[];
+    };
+
+    assert.deepEqual(
+        saved.gates.map((each) => each.key),
+        ["p/m"],
+        "the old gate stays for the requests that wait at it",
+    );
+    assert.ok(saved.gates[0]!.until > Date.now());
+
+    // A restart: the new model's request is not held, and the old model's is.
+    const again = gate({ conversationOf: (id) => Number(id), file, tuning });
+
+    again.install(rt.models);
+    steps.push({ ok: true });
+    assert.equal((await ask(rt, "n", "q")).stopReason, "stop");
+    const stop = new AbortController();
+    const held = ask(rt, "m", "p", { sessionId: "2", signal: stop.signal });
+
+    await sleep(60);
+    assert.equal(rt.calls.length, 3, "the old model's request waits");
+    stop.abort();
+    assert.equal((await held).stopReason, "aborted");
+    again.close();
 });

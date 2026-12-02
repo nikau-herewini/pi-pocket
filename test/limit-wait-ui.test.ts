@@ -35,14 +35,15 @@ before(async () => {
         return;
     }
 
-    const model = scriptedModel(() => {
-        if (state.limited) {
+    // Only the session's own model is limited: another one is there to go on with.
+    const model = scriptedModel((_context, _options, _faux, requestModel) => {
+        if (state.limited && requestModel.id === "faux-1") {
             throw new Error("529 overloaded_error");
         }
 
         state.answered = true;
 
-        return fauxAssistantMessage([fauxText("answered")]);
+        return fauxAssistantMessage([fauxText(`answered by ${requestModel.id}`)]);
     });
 
     app = await openApp(model, undefined, undefined, { minWaitMs: 50, backoffMs: [60_000] });
@@ -119,6 +120,86 @@ test(
         await until(() => state.answered, "the answer");
     },
 );
+
+test("Switch model opens the picker, and a model picked there goes on at once", real, async () => {
+    state.limited = true;
+    state.answered = false;
+    const id = await newSession(app);
+    const wait = async () => app.limits.waitFor(Number(id)) !== undefined;
+    const inPage = (script: string) => page.evaluate(script);
+
+    await app.commands.submit(id, owner(app), { text: "switch me", requestId: "w-3" });
+    await until(wait, "the wait");
+    await page.navigate(`${base}/s/${id}`);
+    await until(
+        async () =>
+            (await inPage(
+                `return String(!!document.querySelector('[data-part="live-switch-model"]'))`,
+            )) === "true",
+        "the Switch model button",
+        20_000,
+    );
+
+    // On a phone the line wraps: the button stays in the column, and the conversation does not scroll sideways.
+    await page.setViewport(VIEWPORTS.mobile);
+
+    const fits = JSON.parse(
+        await inPage(`
+            const scroller = document.querySelector(".pane > .scroller");
+            const button = document.querySelector('[data-part="live-switch-model"]').getBoundingClientRect();
+
+            return JSON.stringify(button.right <= innerWidth && scroller.scrollWidth <= scroller.clientWidth);
+        `),
+    );
+
+    assert.equal(fits, true, "Switch model is on screen, without sideways scrolling");
+
+    // Opening and dismissing the picker changes nothing about the wait.
+    await page.click({ selector: '[data-part="live-switch-model"]' });
+    await until(
+        async () =>
+            (await inPage(`return String(!!document.querySelector(".pop-menu-row"))`)) === "true",
+        "the model picker",
+    );
+    const marked = JSON.parse(
+        await inPage(
+            `return JSON.stringify([...document.querySelectorAll('.pop-menu-row[data-limited="true"]')].map((row) => row.textContent + " " + row.title))`,
+        ),
+    ) as string[];
+
+    assert.equal(marked.length, 1, "only the model the wait holds is marked");
+    assert.match(marked[0]!, /faux-1 .*limited now/);
+    await page.press("Escape");
+    await until(
+        async () =>
+            (await inPage(`return String(!document.querySelector(".pop-menu-row"))`)) === "true",
+        "the picker to close",
+    );
+    assert.ok(await wait(), "the wait is still there");
+
+    // The picker's other choice goes on with the run. A tap a moment after the sheet closed is let go, as the app
+    // does for an impatient second tap: a person takes longer.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await page.click({ selector: '[data-part="live-switch-model"]' });
+    await until(
+        async () =>
+            (await inPage(`return String(!!document.querySelector(".pop-menu-row"))`)) === "true",
+        "the model picker again",
+    );
+    await inPage(`
+        [...document.querySelectorAll(".pop-menu-row")].find((each) => each.textContent.includes("faux-2")).click();
+
+        return "null";
+    `);
+    await until(async () => !(await wait()), "the wait to end");
+    await until(() => state.answered, "the answer");
+
+    const replies = (await app.transcripts.allEntries(id, false)).filter(
+        (entry) => entry.kind === "assistant",
+    );
+
+    assert.equal(replies.at(-1)?.model, "faux-2", "the answer came from the model picked");
+});
 
 test("Stop cancels a retry wait on a phone", real, async () => {
     state.limited = true;

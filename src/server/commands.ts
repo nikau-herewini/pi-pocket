@@ -2108,6 +2108,10 @@ export class Commands {
             thinkingLevel,
             ...(cwd === undefined ? {} : { cwd }),
         };
+        const modelChanged =
+            request.model !== undefined &&
+            (request.model.provider !== current?.model?.provider ||
+                request.model.modelId !== current?.model?.modelId);
 
         if (request.pipPanel === true) {
             // Check and save together: a turn may have started while the picker was open.
@@ -2122,6 +2126,18 @@ export class Commands {
             }, context);
         } else {
             await conversation.configure(change, context);
+
+            // A run that waits for its provider's limit goes on with the model just picked, rather than waiting for the
+            // first one: the same request, with everything it has done (`limit-gate.ts`). Its gate stays for the other
+            // sessions, and a limit of the whole sign-in holds the new model too, as it holds any other request.
+            if (
+                modelChanged &&
+                model !== undefined &&
+                app.limits.switchModel(Number(id), model, thinkingLevel)
+            ) {
+                // No request on the old model follows its tool calls, so nothing of its prompt cache is worth warming.
+                app.cacheKeeper.runEnded(Number(id));
+            }
         }
 
         if (cwd !== undefined && app.sessionMeta(id) !== undefined) {
@@ -2139,10 +2155,6 @@ export class Commands {
         }
 
         const changes: string[] = [];
-        const modelChanged =
-            request.model !== undefined &&
-            (request.model.provider !== current?.model?.provider ||
-                request.model.modelId !== current?.model?.modelId);
 
         if (modelChanged) {
             changes.push(`switched the model to ${model?.name ?? request.model!.modelId}`);

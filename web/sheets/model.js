@@ -92,6 +92,8 @@ export function ModelPicker() {
     // Decided once: a search box that went away when emptied would take the caret with it.
     const [searchable] = useState(() => models.length > MODEL_SEARCH_AT || query !== "");
     const [picked, setPicked] = useState(0);
+    // A model chosen is on its way: one more tap, on another row, would send a second change.
+    const [saving, setSaving] = useState(false);
     const [anchor, setAnchor] = useState(() =>
         forDefault || pipId !== undefined ? null : modelAnchor(),
     );
@@ -123,6 +125,12 @@ export function ModelPicker() {
         ? (chosen?.thinkingLevel ?? agent?.thinkingLevel ?? "off")
         : agent?.thinkingLevel;
     const reasoning = forDefault ? defaultModel?.reasoning : agent?.reasoning;
+    // The wait the session is in, if it is in one (`limit-gate.ts`): a model it holds is not one to go on with now.
+    const limit = view.live?.limit;
+    const limited = (model) =>
+        limit !== undefined &&
+        limit.provider === model.provider &&
+        (limit.scope === "account" || limit.modelId === model.id);
     const shown = choices
         .filter((model) => (!favoritesOnly || isFavorite(model)) && matches(model, query))
         .sort(
@@ -175,7 +183,7 @@ export function ModelPicker() {
     }, [active]);
 
     const pick = (model) => {
-        if (locked) {
+        if (locked || saving) {
             return;
         }
 
@@ -186,7 +194,14 @@ export function ModelPicker() {
 
         attempt(async () => {
             if (!isCurrent(model)) {
-                await configure({ model: { provider: model.provider, modelId: model.id } });
+                setSaving(true);
+
+                try {
+                    // A run waiting for its provider's limit goes on with this model (`Commands.configure`).
+                    await configure({ model: { provider: model.provider, modelId: model.id } });
+                } finally {
+                    setSaving(false);
+                }
             }
 
             closeSheet();
@@ -365,15 +380,16 @@ export function ModelPicker() {
                         class=${`pop-menu-row ${index === active ? "on" : ""} ${isCurrent(model) ? "current" : ""}`}
                         role="option"
                         aria-selected=${isCurrent(model)}
-                        disabled=${locked}
-                        title=${`${model.provider}/${model.id} · ${formatTokens(model.contextWindow)} context${model.images ? " · images" : ""}`}
+                        data-limited=${limited(model) ? "true" : undefined}
+                        disabled=${locked || saving}
+                        title=${`${model.provider}/${model.id} · ${formatTokens(model.contextWindow)} context${model.images ? " · images" : ""}${limited(model) ? " · limited now" : ""}`}
                         onMouseMove=${() => index !== active && setPicked(index)}
                         onClick=${() => pick(model)}
                     >
                         <span class="pop-menu-row-text">
                             <span class="pop-menu-row-name">${model.name}</span>
                             <span class="pop-menu-row-sub">
-                                ${model.provider}${!forDefault && isDefault(model) ? " · default" : ""}${model.signIn ? " · needs sign-in" : ""}
+                                ${model.provider}${!forDefault && isDefault(model) ? " · default" : ""}${model.signIn ? " · needs sign-in" : ""}${limited(model) ? " · limited now" : ""}
                             </span>
                         </span>
                         ${isFavorite(model) && html`<${Icon} name="star" size=${14} />`}
@@ -391,7 +407,7 @@ export function ModelPicker() {
                                 html`<button
                                     role="radio"
                                     aria-checked=${level === each}
-                                    disabled=${locked}
+                                    disabled=${locked || saving}
                                     class=${level === each ? "on" : ""}
                                     onClick=${() => think(each)}
                                 >
