@@ -14,8 +14,9 @@
  * and waits again; `provider-limits.json` only keeps the gates, so each waiting session does not send one rejected
  * request first. A lost or damaged file means no limit is known.
  *
- * It never spends beyond that, chooses no other model, and gives up (`refusing`) rather than wait for a reset too far
- * away, so a limit that does not clear ends the run as it does without this.
+ * It never spends beyond that and never picks another model by itself: only a person does, and then the waiting
+ * request goes on with the model they picked (`switchModel`). It gives up (`refusing`) rather than wait for a reset too
+ * far away, so a limit that does not clear ends the run as it does without this.
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
@@ -26,6 +27,7 @@ import {
     createAssistantMessageEventStream,
     type FetchFunction,
     type Model,
+    type ModelThinkingLevel,
     type SimpleStreamOptions,
     type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -193,6 +195,15 @@ type Waiter = {
     retry?: Gate;
     /** The gate this request is in the set of. */
     at?: Gate | undefined;
+    /** A person picked another model while this request waited: it goes on with that one (see `switchModel`). */
+    switchTo?: ModelSwitch;
+};
+
+/** The model a person picked for a request that waits at a limit, and how hard it thinks. */
+type ModelSwitch = {
+    model: Model<Api>;
+    /** The level `configure` clamped for the new model; left out: the level the request carries. */
+    thinkingLevel?: ModelThinkingLevel;
 };
 
 type Gate = {
@@ -367,6 +378,23 @@ const when = (at: number) =>
         ? ` (${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC)`
         : "";
 
+/**
+ * `options` as a request for a model that thinks at `level`: the level only when it thinks, as a generation sends it.
+ * `undefined` keeps the options as they are.
+ */
+function atLevel(
+    options: SimpleStreamOptions | undefined,
+    level: ModelThinkingLevel | undefined,
+): SimpleStreamOptions | undefined {
+    if (level === undefined) {
+        return options;
+    }
+
+    const { reasoning: _reasoning, ...rest } = options ?? {};
+
+    return level === "off" ? rest : { ...rest, reasoning: level };
+}
+
 function failure(
     model: Model<Api>,
     started: number,
@@ -500,6 +528,38 @@ export class LimitGate {
         return false;
     }
 
+    /**
+     * A person picked another model for this conversation (`Commands.configure`): its waiting request goes on with that
+     * model at once, and only that request leaves its gate. The gate stays for the others, with its time and tries, and
+     * so does a provider's limit that covers the whole sign-in: the new model's request meets it as any other would.
+     * False: nothing of this conversation waits.
+     */
+    switchModel(
+        conversationId: number,
+        model: Model<Api>,
+        thinkingLevel?: ModelThinkingLevel,
+    ): boolean {
+        let switched = false;
+
+        for (const gate of this.#gates.values()) {
+            for (const waiter of gate.waiters) {
+                if (waiter.conversationId !== conversationId) {
+                    continue;
+                }
+
+                waiter.switchTo = {
+                    model,
+                    ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+                };
+                // A request out as the canary hears this when its attempt ends; one napping wakes now.
+                waiter.poke?.();
+                switched = true;
+            }
+        }
+
+        return switched;
+    }
+
     /** A sign-in or a sign-out: what a provider's gates knew is about an account that is gone. Its waiters go on. */
     reset(provider: string): void {
         for (const gate of [...this.#gates.values()]) {
@@ -579,11 +639,13 @@ export class LimitGate {
 
     async #run(
         underlying: StreamSimple,
-        model: Model<Api>,
+        first: Model<Api>,
         context: TranscriptContext,
-        options: SimpleStreamOptions | undefined,
+        given: SimpleStreamOptions | undefined,
         out: AssistantMessageEventStream,
     ): Promise<void> {
+        let model = first;
+        let options = given;
         const signal = options?.signal;
         const started = this.#now();
         const waiter: Waiter = {
@@ -610,6 +672,15 @@ export class LimitGate {
                     return end(failure(model, started, "aborted", "Request was aborted"));
                 }
 
+                // A person picked another model while this request waited: the same request, and what it has done, goes on
+                // with it. Its own time and tries start again, and the gate it left is not touched.
+                const picked = this.#adopt(waiter);
+
+                if (picked !== undefined) {
+                    model = picked.model;
+                    options = atLevel(options, picked.thinkingLevel);
+                }
+
                 const gate = this.#closed(model);
                 let canary: Gate | undefined;
 
@@ -624,7 +695,7 @@ export class LimitGate {
                         return end(failure(model, started, "error", gate.refusal ?? gate.reason));
                     }
 
-                    if (turn === "go") {
+                    if (turn === "go" || turn === "switch") {
                         continue;
                     }
 
@@ -1224,15 +1295,23 @@ export class LimitGate {
      * Wait at `gate` until this request may go. `canary`: it is the one that goes first, to find out. `go`: the gate is
      * open or gone, look again. `refuse`: the gate gave up. `aborted`: the run was stopped.
      */
-    async #wait(gate: Gate, waiter: Waiter): Promise<"canary" | "go" | "refuse" | "aborted"> {
+    async #wait(
+        gate: Gate,
+        waiter: Waiter,
+    ): Promise<"canary" | "go" | "refuse" | "aborted" | "switch"> {
         gate.waiters.add(waiter);
         waiter.at = gate;
         this.#tell(gate, waiter);
 
-        let turn: "canary" | "go" | "refuse" | "aborted" | undefined;
+        let turn: "canary" | "go" | "refuse" | "aborted" | "switch" | undefined;
 
         try {
             for (;;) {
+                // A person picked another model: this request leaves the gate now, and does not try again here.
+                if (waiter.switchTo !== undefined) {
+                    return (turn = "switch");
+                }
+
                 if (isAborted(waiter.signal)) {
                     return (turn = "aborted");
                 }
@@ -1251,7 +1330,7 @@ export class LimitGate {
 
                     delete waiter.releaseAt;
 
-                    return (turn = "go");
+                    return (turn = waiter.switchTo === undefined ? "go" : "switch");
                 }
 
                 if (gate.state === "refusing") {
@@ -1306,6 +1385,25 @@ export class LimitGate {
             waiter.poke = done;
             waiter.signal?.addEventListener("abort", done, { once: true });
         });
+    }
+
+    /**
+     * The model a person picked while this request waited, if any. The request starts again as a new one for that model:
+     * its time, its tries, and its private backoff say nothing about a model it has not tried yet.
+     */
+    #adopt(waiter: Waiter): ModelSwitch | undefined {
+        const picked = waiter.switchTo;
+
+        if (picked === undefined) {
+            return undefined;
+        }
+
+        delete waiter.switchTo;
+        delete waiter.since;
+        delete waiter.retry;
+        waiter.tries = 0;
+
+        return picked;
     }
 
     /** The request is no longer at its gate: it goes on, or is done. */

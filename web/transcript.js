@@ -3445,6 +3445,17 @@ function LiveLine({ live, approvals, start, entries, conversationId }) {
             !waiting &&
             canSteer() &&
             html`<button
+                class="live-retry"
+                data-part="live-switch-model"
+                title="Go on now with another model. Stop ends the wait."
+                onClick=${() => openSheet({ type: "model" })}
+            >Switch model</button>`
+        }
+        ${
+            limit &&
+            !waiting &&
+            canSteer() &&
+            html`<button
                 class="live-retry live-stop"
                 data-part="live-stop"
                 onClick=${() => attempt(actions.abort)}

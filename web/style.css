@@ -3747,7 +3747,8 @@ pre.diff .del {
         flex: 0 1 auto;
     }
 
-    .live-stop {
+    /* The wait's actions, Retry now and Switch model beside Stop, are full tap targets. */
+    .live-retry {
         min-height: 40px;
         min-width: 40px;
     }
