@@ -1,6 +1,7 @@
 // People with access to this server, and invites for more.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Avatar, avatarBlob } from "../avatar.js";
+import { ago } from "../chat.js";
 import {
     actions,
     api,
@@ -13,7 +14,7 @@ import {
     scoped,
     store,
 } from "../store.js";
-import { copyText, html, Icon, Loader, Sheet, timeAgo } from "../ui.js";
+import { Collapse, copyText, html, Icon, Loader, Sheet } from "../ui.js";
 
 const ROLE_TEXT = {
     guest: "Can steer Pi, which can run commands on this machine",
@@ -27,6 +28,10 @@ const LASTS = [
     [24 * 60, "1 day", "in a day"],
     [7 * 24 * 60, "1 week", "in a week"],
 ];
+
+const OWNER_WARNING =
+    "This link signs a device in as you: it can do everything the owner can, in every session and on this " +
+    "machine. Open it only on your own device. Single-use, expires in 15 min.";
 
 /** End an invite nobody will see: one the sheet stopped showing, or one that answered too late to show. */
 const cancelInvite = (invite) => {
@@ -66,6 +71,7 @@ export function InviteSheet({ session = null }) {
     const shown = useRef(null);
     // Closed (gone, or still sliding away): nothing more is made, and what was being made ends when it answers.
     const mounted = useRef(true);
+    const codeBlock = useRef(null);
     const open = () => mounted.current && store.state.sheet?.type === "invite";
     const create = ({ replacing = false } = {}) =>
         attempt(async () => {
@@ -132,74 +138,89 @@ export function InviteSheet({ session = null }) {
     const invite =
         made && made.asked === asked && (made.grant?.role === "owner") === asOwner ? made : null;
     const where = only && here ? `only “${here.title}”` : "every session";
+
+    useEffect(() => {
+        if (invite?.code) {
+            codeBlock.current?.scrollIntoView({
+                block: "nearest",
+                behavior: document.documentElement.dataset.motion === "reduced" ? "auto" : "smooth",
+            });
+        }
+    }, [invite?.code]);
     // As long as the invite shown lasts (a server that does not say: 15 minutes), or, while one is made, as chosen.
     const lasting = LASTS.find(
         ([each]) => each === (invite ? (invite.minutes ?? 15) : minutes),
     )?.[2];
 
-    return html`<${Sheet} title="Invite someone" onClose=${closeSheet}>
+    return html`<${Sheet}
+        title=${asOwner ? "Sign in your other device" : collab() ? "Invite someone" : "Sign in another device"}
+        onClose=${closeSheet}
+        size="form"
+    >
         ${
             me?.role === "owner" &&
-            html`<label class="check">
+            html`<label class="check invite-as-owner">
                 <input
                     type="checkbox"
                     checked=${asOwner}
                     onChange=${(event) => setAsOwner(event.currentTarget.checked)}
                 />
-                Sign in as me (owner)
+                <span>
+                    Sign in as me (owner)
+                    <span class="muted small">For your own other device, not for someone else</span>
+                </span>
             </label>`
         }
-        ${
-            collab() &&
-            !asOwner &&
-            html`<div class="field">
-                <div class="label">They can</div>
-                <div class="segmented">
-                    <button
-                        class=${role === "guest" ? "on" : ""}
-                        aria-pressed=${role === "guest"}
-                        onClick=${() => setRole("guest")}
-                    >
-                        Steer
-                    </button>
-                    <button
-                        class=${role === "viewer" ? "on" : ""}
-                        aria-pressed=${role === "viewer"}
-                        onClick=${() => setRole("viewer")}
-                    >
-                        View only
-                    </button>
-                </div>
-                <div class="muted small">
-                    ${ROLE_TEXT[role]}.${role === "guest" && only ? " Seeing one session in the app does not limit what Pi can reach on the machine." : ""}
-                </div>
-            </div>
-            ${
-                here &&
-                html`<div class="field">
-                    <div class="label">In</div>
+        <${Collapse} open=${collab() && !asOwner} animateOnMount=${false} className="invite-fields">
+            ${() => html`<div class="invite-fields-stack">
+                <div class="field">
+                    <div class="label">They can</div>
                     <div class="segmented">
                         <button
-                            class=${!only ? "on" : ""}
-                            aria-pressed=${!only}
-                            onClick=${() => setOnly(false)}
+                            class=${role === "guest" ? "on" : ""}
+                            aria-pressed=${role === "guest"}
+                            onClick=${() => setRole("guest")}
                         >
-                            Every session
+                            Steer
                         </button>
                         <button
-                            class=${only ? "on" : ""}
-                            aria-pressed=${only}
-                            onClick=${() => setOnly(true)}
+                            class=${role === "viewer" ? "on" : ""}
+                            aria-pressed=${role === "viewer"}
+                            onClick=${() => setRole("viewer")}
                         >
-                            Only this session
+                            View only
                         </button>
                     </div>
-                </div>`
-            }`
-        }
-        ${
-            !asOwner &&
-            html`<div class="field">
+                    <div class="muted small">
+                        ${ROLE_TEXT[role]}.${role === "guest" && only ? " Seeing one session in the app does not limit what Pi can reach on the machine." : ""}
+                    </div>
+                </div>
+                ${
+                    here &&
+                    html`<div class="field">
+                        <div class="label">In</div>
+                        <div class="segmented">
+                            <button
+                                class=${!only ? "on" : ""}
+                                aria-pressed=${!only}
+                                onClick=${() => setOnly(false)}
+                            >
+                                Every session
+                            </button>
+                            <button
+                                class=${only ? "on" : ""}
+                                aria-pressed=${only}
+                                onClick=${() => setOnly(true)}
+                            >
+                                Only this session
+                            </button>
+                        </div>
+                    </div>`
+                }
+            </div>`}
+        <//>
+        <${Collapse} open=${!asOwner} animateOnMount=${false}>
+            ${() => html`<div class="field">
                 <div class="label">Expires after</div>
                 <div class="segmented">
                     ${LASTS.map(
@@ -212,35 +233,39 @@ export function InviteSheet({ session = null }) {
                         </button>`,
                     )}
                 </div>
-            </div>`
+            </div>`}
+        <//>
+        ${
+            asOwner
+                ? html`<div class="error-box invite-owner-note" role="note">
+                      <b>Full owner control.</b> ${OWNER_WARNING}
+                  </div>`
+                : html`<p class="muted small">Single-use · expires ${lasting} · sees ${where}.</p>`
         }
-        <p class="muted small">
-            ${
-                asOwner
-                    ? "Scan this on your other device, or send it the link. That device signs in as you, the owner. It works once and expires in 15 minutes."
-                    : `Scan this on the other device, or send it the link. It works once and expires ${lasting}. Whoever joins sees ${where}.`
-            }
-        </p>
         ${
             invite?.access?.url &&
             html`<p class="muted small">Other devices connect through ${invite.access.label}.</p>`
         }
         ${
             invite
-                ? html`<div class="invite">
+                ? html`<div class="invite invite-appear" key=${invite.code}>
                     ${
                         invite.local &&
                         html`<div class="error-box">
                             This link only works on this device. To let other devices in, press <span class="mono">a</span> in the Pi Pocket terminal (or start it with <span class="mono">--access</span>) and pick Local network, Cloudflare Tunnel, or Tailscale. Then make a new invite.
                         </div>`
                     }
-                    <div class="invite-details">
+                    <div class="invite-details invite-appear">
                     <div class="qr" dangerouslySetInnerHTML=${{ __html: invite.svg }}></div>
-                    <div class="invite-code">
+                    <p class="invite-ready" role="status">
+                        ${`Invite ready, code ${invite.code.split("").join(" ")}. Copy is below.`}
+                    </p>
+                    <div class="invite-code" ref=${codeBlock}>
                         <div class="invite-code-head">
                             <span>Invite code</span>
                             <button
-                                class="link small"
+                                class="link small invite-code-copy"
+                                aria-label="Copy the invite code"
                                 onClick=${() =>
                                     copyText(invite.code).then(
                                         () => notify("info", "Code copied."),
@@ -257,9 +282,7 @@ export function InviteSheet({ session = null }) {
                             <span>${invite.code.slice(0, 5)}</span>
                             <span>${invite.code.slice(5)}</span>
                         </div>
-                        <div class="muted small">
-                            Or enter it on the other device's sign-in screen.
-                        </div>
+                        <div class="muted small">Enter on the sign-in screen.</div>
                     </div>
                     </div>
                     <div class="row">
@@ -283,24 +306,40 @@ export function InviteSheet({ session = null }) {
                     </div>
                     ${
                         invite.alternatives?.length > 0 &&
-                        html`<p class="muted small">
-                            Also reachable at: ${invite.alternatives.map(
-                                (url) => html`<span class="mono">${url} </span>`,
+                        html`<div class="muted small">
+                            Also reachable at:
+                            ${invite.alternatives.map(
+                                (url) => html`<span class="invite-alternative">
+                                    <span class="mono">${url}</span>
+                                    <button
+                                        class="link small"
+                                        aria-label=${`Copy ${url}`}
+                                        onClick=${() =>
+                                            copyText(url).then(
+                                                () => notify("info", "Link copied."),
+                                                () => notify("error", "Could not copy."),
+                                            )}
+                                    >
+                                        Copy
+                                    </button>
+                                </span>`,
                             )}
-                        </p>`
+                        </div>`
                     }
                 </div>`
                 : failed
-                  ? html`<p class="muted small">No invite yet. Tap New invite to try again.</p>`
+                  ? html`<p class="muted small">No invite was made. Try again with New invite.</p>`
                   : html`<${Loader} label="Making an invite" />`
         }
-        <button
-            class="button wide"
-            disabled=${!invite && !failed}
-            onClick=${() => create()}
-        >
-            New invite
-        </button>
+        <div class="row dialog-bar">
+            <button
+                class="button wide"
+                aria-disabled=${!invite && !failed ? "true" : null}
+                onClick=${() => (invite || failed) && create()}
+            >
+                New invite
+            </button>
+        </div>
         ${!collab() && html`<${PeopleList} />`}
     <//>`;
 }
@@ -314,7 +353,7 @@ function lastSeen(person) {
         return "not seen yet";
     }
 
-    return `seen ${timeAgo(person.lastSeen)}${timeAgo(person.lastSeen) === "now" ? "" : " ago"}`;
+    return `seen ${ago(person.lastSeen)}`;
 }
 
 /** Your own picture: choose one (cropped and shrunk here before it is sent), or take it away. */
@@ -359,16 +398,30 @@ function PeopleList() {
     const ordered = [...users].sort(
         (a, b) =>
             Number(Boolean(b.online)) - Number(Boolean(a.online)) ||
-            (b.lastSeen ?? 0) - (a.lastSeen ?? 0),
+            (b.lastSeen ?? 0) - (a.lastSeen ?? 0) ||
+            a.name.localeCompare(b.name) ||
+            a.id.localeCompare(b.id),
     );
-    const change = (person, patch) =>
+    const change = (person, patch, question) =>
+        (!question || confirm(question)) &&
         attempt(async () => store.set({ users: await actions.setAccess(person.id, patch) }));
+    const roleOf = (person) =>
+        person.role === "owner" ? "Owner" : person.role === "viewer" ? "View only" : "Can steer";
 
     return html`<div class="group">
-        <div class="group-title">People</div>
+        <div class="group-title people-group-head">
+            <span>Who has access</span>
+            <span class="people-list-count">${users.length}</span>
+        </div>
         <div class="sheet-list">
-        ${ordered.map(
-            (person) => html`<div class="person-row" key=${person.id}>
+        ${ordered.map((person) => {
+            const hasActions = owner && person.role !== "owner";
+            const multiActions = hasActions && collab() && Boolean(person.sessions);
+
+            return html`<div
+                class=${`person-row dialog-row ${hasActions ? "with-actions" : ""} ${multiActions ? "multi-actions" : ""}`}
+                key=${person.id}
+            >
                 <span class="people-here">
                     <${Avatar} person=${person} size=${32} />
                     <span
@@ -377,27 +430,40 @@ function PeopleList() {
                     ></span>
                 </span>
                 <div class="person-main">
-                    <div>
-                        ${person.name}
-                        ${person.id === me?.id ? html` <span class="muted small">(you)</span>` : ""}
+                    <div class="person-name">
+                        <span>${person.name}</span>
+                        ${person.id === me?.id ? html`<span class="muted small">(you)</span>` : ""}
                     </div>
-                    <div class="muted small">
-                        ${person.role === "owner" ? "owner" : person.role === "viewer" ? "view only" : "can steer"}
-                        ${person.sessions ? ` · only ${person.sessions.map(sessionTitle).join(", ")}` : ""} · ${lastSeen(person)}
+                    <div class="muted small person-status">
+                        <span class=${`person-role role-${person.role}`}>${roleOf(person)}</span>
+                        ${
+                            person.sessions &&
+                            html`<span class="person-scope">
+                                only ${person.sessions.map(sessionTitle).join(", ")}
+                            </span>
+                            <span class="person-sep" aria-hidden="true">·</span>`
+                        }
+                        <span class="person-seen">${lastSeen(person)}</span>
                     </div>
                 </div>
                 ${
-                    owner &&
-                    person.role !== "owner" &&
-                    html`<div class="person-actions">
+                    hasActions &&
+                    html`<div class=${`person-actions ${multiActions ? "multi" : ""}`}>
                         ${
                             collab() &&
                             html`<button
                                 class="button small"
-                                title="Change what they can do"
-                                onClick=${() => change(person, { role: person.role === "viewer" ? "guest" : "viewer" })}
+                                aria-label=${person.role === "viewer" ? `Let ${person.name} steer Pi` : `Make ${person.name} view only`}
+                                onClick=${() =>
+                                    person.role === "viewer"
+                                        ? change(
+                                              person,
+                                              { role: "guest" },
+                                              `Let ${person.name} steer Pi? Pi can run commands on this machine for them.`,
+                                          )
+                                        : change(person, { role: "viewer" })}
                             >
-                                ${person.role === "viewer" ? "Let steer" : "View only"}
+                                ${person.role === "viewer" ? "Allow steering" : "Make view only"}
                             </button>`
                         }
                         ${
@@ -405,14 +471,19 @@ function PeopleList() {
                             person.sessions &&
                             html`<button
                                 class="button small"
-                                title="Let them see every session"
-                                onClick=${() => change(person, { sessions: null })}
+                                aria-label=${`Let ${person.name} see every session`}
+                                onClick=${() =>
+                                    change(
+                                        person,
+                                        { sessions: null },
+                                        `Let ${person.name} see every session, not only ${person.sessions.map(sessionTitle).join(", ")}?`,
+                                    )}
                             >
-                                All sessions
+                                Allow all sessions
                             </button>`
                         }
                         <button
-                            class="button small ghost"
+                            class="button small ghost person-remove"
                             onClick=${() =>
                                 confirm(`Remove ${person.name}? Their devices are signed out.`) &&
                                 attempt(async () => {
@@ -428,8 +499,8 @@ function PeopleList() {
                         </button>
                     </div>`
                 }
-            </div>`,
-        )}
+            </div>`;
+        })}
         </div>
     </div>`;
 }
@@ -437,7 +508,7 @@ function PeopleList() {
 export function PeopleSheet() {
     const canInvite = canSteer() && !scoped();
 
-    return html`<${Sheet} title="People" onClose=${closeSheet}>
+    return html`<${Sheet} title="People" onClose=${closeSheet} size="list">
         ${
             canInvite &&
             html`<button class="button primary wide" onClick=${() => openSheet({ type: "invite" })}>

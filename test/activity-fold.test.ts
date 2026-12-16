@@ -1,47 +1,77 @@
-// Whether an activity group opens (web/activity-fold.js): Appearance's Keep activity folded keeps groups on their one
-// line while they run and in the newest turn, until someone opens one; off, the newest turn's groups open as they did.
+// Which activity groups in the conversation open (web/activity-fold.js): a click or a jump first, then a thought alone
+// in its group by Keep activity folded and Show thinking's mode, then the newest and live groups by Keep activity folded.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 type Lone = { partial?: boolean; streaming?: boolean; text?: string };
-type Options = {
+type Args = {
     chosen?: boolean;
     lone?: Lone | null;
     live?: boolean;
     newest?: boolean;
-    reading?: boolean;
+    words?: boolean;
     fold?: boolean;
 };
+type ActivityFold = { activityOpen: (args: Args) => boolean };
 
+// A plain ES module of the web app's: a path the type checker does not follow, as it has no types of its own.
 const { activityOpen } = (await import(
     new URL("../web/activity-fold.js", import.meta.url).href
-)) as { activityOpen: (options: Options) => boolean };
+)) as ActivityFold;
 
-test("with folding on, a live group in the newest turn stays folded until opened", () => {
-    const live = { live: true, newest: true, fold: true };
+const thought = (fields: Partial<Lone> = {}): Lone => ({ text: "a thought", ...fields });
 
-    assert.equal(activityOpen(live), false);
-    // A click, or a jump to one of its answers, opens it.
-    assert.equal(activityOpen({ ...live, chosen: true }), true);
-    // A click that closed it keeps it closed, even with folding off.
-    assert.equal(activityOpen({ ...live, fold: false, chosen: false }), false);
+test("a thought alone starts folded with Show thinking folded or off", () => {
+    assert.equal(activityOpen({ lone: thought(), words: false, newest: true }), false);
+    assert.equal(activityOpen({ lone: thought(), words: false, live: true }), false);
 });
 
-test("with folding off, the newest turn's groups open as before", () => {
-    assert.equal(activityOpen({ live: true, newest: false, fold: false }), true);
-    assert.equal(activityOpen({ live: false, newest: true, fold: false }), true);
-    assert.equal(activityOpen({ live: false, newest: false, fold: false }), false);
+test("a thought alone opens with Show thinking on open, once it is written", () => {
+    assert.equal(activityOpen({ lone: thought(), words: true }), true);
+    // A thought being written shows above the live line, not here.
+    assert.equal(activityOpen({ lone: thought({ streaming: true }), words: true }), false);
+    // A blank one has nothing to open.
+    assert.equal(activityOpen({ lone: thought({ text: "  " }), words: true }), false);
 });
 
-test("a lone thought keeps its Show thinking rule, with folding on or off", () => {
-    const thought = { streaming: false, text: "hmm" };
+test("Keep activity folded keeps a thought alone shut, and a click opens it", () => {
+    assert.equal(activityOpen({ lone: thought(), words: true, fold: true }), false);
+    assert.equal(activityOpen({ lone: thought(), words: true, fold: true, chosen: true }), true);
+});
 
-    for (const fold of [true, false]) {
-        assert.equal(activityOpen({ lone: thought, reading: true, fold }), true);
-        assert.equal(activityOpen({ lone: thought, reading: false, fold }), false);
-        assert.equal(
-            activityOpen({ lone: { ...thought, partial: true }, reading: true, fold }),
-            false,
-        );
+test("a thought whose words have not come stays folded, whoever asks for it", () => {
+    const lone = thought({ partial: true });
+
+    assert.equal(activityOpen({ lone, words: true }), false);
+    assert.equal(activityOpen({ lone, chosen: true }), false);
+});
+
+test("a click opens a thought that starts folded, and closes one that starts open", () => {
+    assert.equal(activityOpen({ lone: thought(), words: false, chosen: true }), true);
+    assert.equal(activityOpen({ lone: thought(), words: true, chosen: false }), false);
+});
+
+test("Keep activity folded keeps a group closed whatever it does", () => {
+    const closed = [
+        { live: true },
+        { newest: true },
+        { live: true, newest: true },
+        { live: false, newest: false },
+    ];
+
+    for (const group of closed) {
+        assert.equal(activityOpen({ ...group, fold: true }), false);
     }
+});
+
+test("without Keep activity folded, the newest and live groups open", () => {
+    assert.equal(activityOpen({ live: false, newest: false }), false);
+    assert.equal(activityOpen({ newest: true }), true);
+    assert.equal(activityOpen({ live: true }), true);
+    assert.equal(activityOpen({ live: true, fold: false }), true);
+});
+
+test("a click on a group's line wins over Keep activity folded", () => {
+    assert.equal(activityOpen({ newest: true, fold: true, chosen: true }), true);
+    assert.equal(activityOpen({ newest: true, chosen: false }), false);
 });

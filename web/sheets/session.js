@@ -1,6 +1,8 @@
-import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import { useContext, useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import { isNetworkError, NETWORK_ERROR_MESSAGE } from "../api-client.js";
 import { sessionActions } from "../extension-ui.js";
 import { finishedUnseen } from "../seen.js";
+import { DraftPreview } from "../session-draft.js";
 import {
     deselectInList,
     markRead,
@@ -21,9 +23,10 @@ import {
     sessionUnread,
     setUnread,
     store,
+    worktreeReleasedOf,
 } from "../store.js";
 import { isPinned, movePin, togglePin } from "../theme.js";
-import { copyText, html, item, scrimPress, Sheet } from "../ui.js";
+import { copyText, html, scrimPress, Sheet, SheetInfo } from "../ui.js";
 
 const linkOf = (id) => `${location.origin}/s/${id}`;
 
@@ -42,7 +45,15 @@ function fork(id) {
 
     forking = true;
     attempt(async () => {
-        const created = await actions.forkSession(id);
+        let created;
+
+        try {
+            created = await actions.forkSession(id);
+        } catch (error) {
+            throw new Error(
+                `Could not fork: ${isNetworkError(error) ? NETWORK_ERROR_MESSAGE : (error?.message ?? String(error))}`,
+            );
+        }
 
         navigate(created.id);
         notify("info", "Opened the fork. The original is unchanged.");
@@ -58,7 +69,7 @@ const newIn = (cwd) =>
         navigate(created.id);
     });
 
-function sessionItems(session) {
+function sessionItems(session, released) {
     const { id } = session;
     const steer = canSteer();
     // People invited to one session start none, and invite nobody.
@@ -70,27 +81,33 @@ function sessionItems(session) {
 
     return [
         [
+            "Open and copy",
             { label: "Open in new tab", run: () => window.open(linkOf(id), "_blank", "noopener") },
             { label: "Copy link", run: () => copy(linkOf(id), "link") },
             { label: "Copy folder path", run: () => copy(session.cwd, "folder path") },
         ],
         [
+            "This session",
             steer && {
                 label: "Rename",
                 opens: true,
                 run: () => store.set({ sheet: { type: "rename", id } }),
             },
-            starts && { label: "Fork", hint: "up to the last reply", run: () => fork(id) },
-            starts && { label: "New session in this folder", run: () => newIn(session.cwd) },
+            starts && !released && { label: "Fork", run: () => fork(id) },
+            starts &&
+                !released && {
+                    label: "New session in this folder",
+                    run: () => newIn(session.cwd),
+                },
             starts &&
                 collab() && {
                     label: "Share",
-                    hint: "invite someone",
                     opens: true,
                     run: () => store.set({ sheet: { type: "invite", session: id } }),
                 },
         ],
         [
+            "In this browser",
             !session.archived && {
                 label: pinned ? "Unpin from the top" : "Pin to the top",
                 hint: "this browser",
@@ -98,14 +115,12 @@ function sessionItems(session) {
             },
             pinned &&
                 pins[0] !== id && {
-                    label: "Move to top",
-                    hint: "of the pinned",
+                    label: "Move pin to top",
                     run: () => movePin(id, false),
                 },
             pinned &&
                 pins.at(-1) !== id && {
-                    label: "Move to bottom",
-                    hint: "of the pinned",
+                    label: "Move pin to bottom",
                     run: () => movePin(id, true),
                 },
             // Read for any reason (a mark, a finished run not seen, new chat) offers Mark read, which clears all of them:
@@ -119,27 +134,35 @@ function sessionItems(session) {
                           run: () => setUnread(id, true),
                       }),
         ],
-        sessionActions().map((action) => ({
-            label: action.label,
-            hint: action.module,
-            run: () => action.run([id]),
-        })),
         [
+            "Extensions",
+            ...sessionActions().map((action) => ({
+                label: action.label,
+                hint: action.module,
+                run: () => action.run([id]),
+            })),
+        ],
+        [
+            "Session list",
             selectedInList() > 0
                 ? {
                       label: "Deselect all",
                       hint: `${selectedInList()} selected`,
                       run: deselectInList,
                   }
-                : { label: "Select", hint: "then add others", run: () => selectFromList(id) },
+                : { label: "Select", run: () => selectFromList(id) },
+        ],
+        [
+            null,
             steer && {
                 label: session.archived ? "Unarchive" : "Archive",
+                caution: !session.archived,
                 run: () => setArchived([id], !session.archived),
             },
         ],
     ]
-        .map((group) => group.filter(Boolean))
-        .filter((group) => group.length > 0);
+        .map(([title, ...items]) => ({ title, items: items.filter(Boolean) }))
+        .filter((group) => group.items.length > 0);
 }
 
 const runItem = (each) => () => {
@@ -150,45 +173,119 @@ const runItem = (each) => () => {
     each.run();
 };
 
+const sessionRow = (each) =>
+    html`<button class=${`list-item ${each.caution ? "caution" : ""}`} onClick=${runItem(each)}>
+        <span>${each.label}</span>
+        ${each.hint && html`<span class="muted small">${each.hint}</span>`}
+    </button>`;
+
 export function SessionSheet({ id, at = null }) {
     const session = store.state.sessions.find((each) => each.id === id);
-    const groups = sessionItems(session);
+    const released = Boolean(worktreeReleasedOf(session));
+    const groups = sessionItems(session, released);
+    const preview =
+        session.title == null &&
+        !released &&
+        html`<${DraftPreview} session=${session} menu=${!!at} />`;
 
     if (at) {
-        return html`<${SessionMenu} title=${session.title ?? "New session"} groups=${groups} at=${at} />`;
+        return html`<${SessionMenu}
+            title=${session.title ?? "New session"}
+            groups=${groups}
+            at=${at}
+            preview=${preview}
+        />`;
     }
 
-    return html`<${Sheet} title=${session.title ?? "New session"} onClose=${closeSheet}>
-        <div class="sheet-list">
-            ${groups.flat().map((each) => item(each.label, runItem(each), each.hint))}
-        </div>
+    return html`<${Sheet} title=${session.title ?? "New session"} onClose=${closeSheet} size="small">
+        ${preview}
+        ${groups.map(
+            (group) => html`<div class="session-sheet-group" role="group" aria-label=${group.title}>
+                ${group.title && html`<div class="group-title">${group.title}</div>`}
+                <div class="sheet-list">
+                    ${group.items.map((each) => sessionRow(each))}
+                </div>
+            </div>`,
+        )}
     <//>`;
 }
 
-function SessionMenu({ title, groups, at }) {
+function SessionMenu({ title, groups, at, preview }) {
+    const info = useContext(SheetInfo);
     const box = useRef(null);
 
     useLayoutEffect(() => {
         const menu = box.current;
-        // Unscaled: the opening animation scales the menu, and a scaled size is a little short.
-        const width = menu.offsetWidth;
-        const height = menu.offsetHeight;
-        const left = at.x + width + 8 > innerWidth ? Math.max(8, at.x - width) : at.x;
-        const top = at.y + height + 8 > innerHeight ? Math.max(8, at.y - height) : at.y;
+        let placed = false;
 
-        menu.style.left = `${left}px`;
-        menu.style.top = `${top}px`;
-        menu.focus({ preventScroll: true });
+        const place = () => {
+            const draft = menu.querySelector(".draft-preview");
+
+            if (draft) {
+                menu.style.maxHeight = "";
+            }
+
+            // Unscaled: the opening animation scales the menu, and a scaled size is a little short.
+            const width = menu.offsetWidth;
+            const height = menu.offsetHeight;
+            const flipX = at.x + width + 8 > innerWidth;
+            const flipY = !placed && at.y + height + 8 > innerHeight;
+            const left = flipX ? Math.max(8, at.x - width) : at.x;
+            const top = placed
+                ? Math.max(8, Math.min(parseFloat(menu.style.top), innerHeight - height - 8))
+                : flipY
+                  ? Math.max(8, at.y - height)
+                  : at.y;
+
+            if (!placed) {
+                menu.style.transformOrigin = `${flipX ? "right" : "left"} ${flipY ? "bottom" : "top"}`;
+            }
+
+            placed = true;
+
+            menu.style.left = `${left}px`;
+            menu.style.top = `${top}px`;
+
+            if (draft) {
+                menu.style.maxHeight = `calc(100dvh - ${top + 8}px)`;
+            }
+        };
+
+        place();
+
+        if (!info?.closing) {
+            menu.focus({ preventScroll: true });
+        }
+
+        const resized = new ResizeObserver(() => requestAnimationFrame(place));
+
+        resized.observe(menu.querySelector(".draft-preview") ?? menu);
+
+        return () => resized.disconnect();
     }, [at.x, at.y]);
 
     useEffect(() => {
-        const onKey = (event) =>
-            event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && closeSheet();
+        const onKey = (event) => {
+            if (
+                event.key !== "Escape" ||
+                event.isComposing ||
+                event.keyCode === 229 ||
+                event.defaultPrevented ||
+                store.state.launcher ||
+                store.state.auth ||
+                info?.closing
+            ) {
+                return;
+            }
+
+            event.preventDefault();
+            closeSheet();
+        };
 
         addEventListener("keydown", onKey);
 
         return () => removeEventListener("keydown", onKey);
-    }, []);
+    }, [info?.closing]);
 
     const onKeyDown = (event) => {
         // Here as well as on the window: the menu has the focus from its first frame, before effects run.
@@ -236,6 +333,7 @@ function SessionMenu({ title, groups, at }) {
         <section
             class="pop-menu session-menu"
             data-part="session-menu"
+            data-state=${info?.closing ? "closing" : undefined}
             ref=${box}
             role="menu"
             aria-label=${title}
@@ -243,11 +341,12 @@ function SessionMenu({ title, groups, at }) {
             onKeyDown=${onKeyDown}
             onContextMenu=${(event) => event.preventDefault()}
         >
+            ${preview}
             ${groups.map(
                 (group) => html`<div class="session-menu-group" role="group">
-                    ${group.map(
+                    ${group.items.map(
                         (each) => html`<button
-                            class="session-menu-item"
+                            class=${`session-menu-item ${each.caution ? "caution" : ""}`}
                             role="menuitem"
                             onClick=${runItem(each)}
                         >

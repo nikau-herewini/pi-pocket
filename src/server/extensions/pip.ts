@@ -162,6 +162,7 @@ function preamble(name: string): string {
 
 ${name} reaches you from a small panel over whatever they are doing, often on a phone, and relies on you: be dependable before fast. So:
 - Be brief: a sentence or a short list. Lead with the answer. No headings, no preamble.
+- Acknowledge first. When a request needs your tools, begin with one short sentence that says what you will do now, then call the tools in the same turn. ${name} must never wait in silence while you work. When you can answer at once from what you know, just answer. After the tools, say what actually happened.
 - Link every session you mention as [its title](/s/ID), so it opens with a tap.
 - For hands-on work, use session_start with a clear, self-contained task, or find a suitable session with sessions, read it with session_read, then use session_send. Starting or sending a task gets a report back by default; tell your person what actually happened, not just what you intend to do.
 - Check before you act: before you message, stop, archive, follow, redo, or reschedule anything in a session, read it as it is now (session_read) and do only what it needs. Never send one message to several sessions without checking each.
@@ -275,15 +276,14 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
                 name: "rankSessions",
                 label: "Rank query matches",
                 description:
-                    "With a search, one classifier-model call ranks the top matches of the sessions tool, so what the words are about comes first in what PiP reads. Off by default; any failure keeps today's order. Sends the words and up to 8 sessions' titles, folders, branches to the classifier's provider.",
+                    "Ranks top session search results by relevance. Sends the query and up to 8 session titles, folders, and branches to the classifier provider.",
                 type: "boolean",
                 default: false,
             },
             {
                 name: "classifyModel",
                 label: "Classify model",
-                description:
-                    "Optional own classifier, provider/modelId. Empty: the one chosen in Providers. With neither, matches keep today's order.",
+                description: "provider/modelId. Empty uses the Providers classifier.",
                 type: "text",
                 default: "",
             },
@@ -617,7 +617,7 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
             { open: true },
         ),
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             if (args.action === "list") {
                 const items = await host.pip.schedules(api.conversationId, args.session);
 
@@ -645,12 +645,15 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
                 throw new Error("add needs when and message.");
             }
 
+            // A stopped call saves no schedule: checked now, and again by the commit, which takes the call's context.
+            context.abortSignal?.throwIfAborted();
             const added = await host.pip.schedule(
                 api.conversationId,
                 args.session,
                 args.when,
                 args.message,
                 key(api),
+                context,
             );
 
             return reply(
@@ -751,7 +754,7 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
         // Safe to run again: an add finds the watch this very call made, list only reads, and removing one that is gone
         // changes nothing.
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             if (args.action === "list") {
                 const watches = await host.pip.repoWatches(api.conversationId);
 
@@ -791,6 +794,8 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
                 );
             }
 
+            // A stopped call saves no watch: checked now, and again by the commit, which takes the call's context.
+            context.abortSignal?.throwIfAborted();
             const added = await host.pip.addRepoWatch(
                 api.conversationId,
                 {
@@ -803,6 +808,7 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
                     ...(args.to === undefined ? {} : { to: args.to }),
                 },
                 key(api),
+                context,
             );
 
             return reply(
@@ -831,15 +837,18 @@ export default function createPip(host: PocketHost, web?: ExtensionWeb) {
         // Safe to run again: a start finds the watch this very call made, status only reads, and stopping twice is
         // stopping once.
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             const link = `/s/${String(args.session)}`;
 
             if (args.action === "start") {
+                // A stopped call starts no watch: checked now, and again by the commit, which takes the call's context.
+                context.abortSignal?.throwIfAborted();
                 const watch = await host.pip.watchPr(
                     api.conversationId,
                     args.session,
                     args.pr,
                     key(api),
+                    context,
                 );
 
                 return reply(

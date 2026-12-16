@@ -6,6 +6,19 @@ const LABELS = {
     start: "start session",
     send: "message session",
     list: "list sessions",
+    read: "read session",
+    accept: "accept worker",
+    stop: "stop session",
+    step: "set step",
+};
+
+const SUMMARIES = {
+    start: { verb: "started", noun: "session" },
+    send: { verb: "messaged", noun: "session", by: "to" },
+    read: { verb: "read", noun: "session" },
+    accept: { verb: "accepted", noun: "worker" },
+    stop: { verb: "stopped", noun: "session" },
+    step: { verb: "set its step" },
 };
 
 const text = (value) => (typeof value === "string" ? value : "");
@@ -14,16 +27,19 @@ export default function setup(pocket) {
     pocket.toolCall({
         tool: "team",
         icon: "fork",
-        label: (args) => LABELS[args.action] ?? "linked sessions",
+        label: (args) =>
+            args.action === "read" && args.history === true
+                ? "read worker history"
+                : (LABELS[args.action] ?? "linked sessions"),
         subject: (args) =>
-            [args.action === "start" ? text(args.title) : "", text(args.message)]
+            [
+                args.action === "start" ? text(args.title) : "",
+                args.action === "stop" ? text(args.reason) : "",
+                args.action === "stop" && args.keepJobs === true ? "keep jobs" : "",
+                text(args.message),
+            ]
                 .filter((part) => part !== "")
                 .join(" · "),
-        summary: (args) =>
-            args.action === "start"
-                ? { verb: "started", noun: "session" }
-                : args.action === "send"
-                  ? { verb: "messaged", noun: "session", by: "to" }
-                  : { verb: "checked linked sessions" },
+        summary: (args) => SUMMARIES[args.action] ?? { verb: "checked linked sessions" },
     });
 }

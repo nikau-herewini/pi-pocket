@@ -2,9 +2,10 @@
 // pinned messages, and shared notes.
 
 import { Component } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { Avatar, initials, personColor } from "./avatar.js";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { Avatar, personColor } from "./avatar.js";
 import { notesDrafts } from "./notes-drafts.js";
+import { isLiveChat } from "./people-state.js";
 import {
     actions,
     attempt,
@@ -17,7 +18,9 @@ import {
     drafts,
     insertIntoComposer,
     isLoaded,
+    isRow,
     loadEarlier,
+    loadedFrom,
     markChatRead,
     notify,
     openSheet,
@@ -25,8 +28,23 @@ import {
     revealEntry,
     store,
     typing,
+    uid,
 } from "./store.js";
-import { clockTime, copyText, html, Icon, Loader, Sheet, Spinner, timeAgo } from "./ui.js";
+import {
+    clockTime,
+    Collapse,
+    copyText,
+    html,
+    Icon,
+    Loader,
+    Sheet,
+    SheetInfo,
+    Slide,
+    Spinner,
+    timeAgo,
+    usePresence,
+    useSlide,
+} from "./ui.js";
 
 const coarse = matchMedia("(pointer: coarse)").matches;
 
@@ -38,6 +56,12 @@ export function chatUnread(state = store.state) {
             message.userId !== state.me?.id &&
             message.at > state.chatRead,
     ).length;
+}
+
+function whereIs(user, presence) {
+    const seen = presence.find((person) => person.id === user.id);
+
+    return !seen ? "" : seen.away ? "away" : "here";
 }
 
 /** The current name of whoever sent a message, or the name they had when they sent it. */
@@ -80,10 +104,11 @@ export function PeopleButton() {
                           class=${`online-mark ${shown.away ? "away" : ""}`}
                           aria-hidden="true"
                       ></span>
+                      ${unread > 0 && html`<span class="badge">${unread}</span>`}
                   </span>
                   ${others.length > 1 && html`<span class="people-more">+${others.length - 1}</span>`}`
         }
-        ${unread > 0 && html`<span class="badge">${unread}</span>`}
+        ${others.length === 0 && unread > 0 && html`<span class="badge">${unread}</span>`}
     </button>`;
 }
 
@@ -110,18 +135,29 @@ function typingText(people, where, me) {
 export function TypingLine({ where }) {
     const { presence, me } = store.state;
     const text = typingText(presence, where, me);
+    const [shown, leaving] = usePresence(text, 140);
 
-    if (!text) {
+    if (!shown) {
         return null;
     }
 
-    return html`<div class="typing-line" aria-live="polite">
+    return html`<div
+        class=${`typing-line ${leaving ? "leaving" : ""}`}
+        aria-live="polite"
+        aria-hidden=${leaving ? "true" : undefined}
+    >
         <span class="typing-dots"><span></span><span></span><span></span></span>
-        ${text}
+        ${shown}
     </div>`;
 }
 
 const clock = (at) => clockTime(new Date(at));
+
+export function ago(at) {
+    const short = timeAgo(at);
+
+    return short === "now" ? "just now" : /^\d+[mhd]$/.test(short) ? `${short} ago` : short;
+}
 
 /** The newest jump: an earlier one still loading gives way to it. */
 let jumps = 0;
@@ -152,6 +188,15 @@ export function jumpToEntry(entryId, { quiet = false } = {}) {
     return show(entryId, jump, quiet);
 }
 
+function missingWhy(entryId) {
+    const { view } = store.state;
+    const first = view.entries.get(view.order[0]);
+
+    return view.order.includes(entryId) || first?.kind === "compaction" || first?.kind === "reset"
+        ? "That message is in earlier history: use “Show earlier messages” at the top."
+        : "That message is no longer in this conversation.";
+}
+
 /** The scroll and flash of a jump, once the entry is loaded. */
 function show(entryId, jump, quiet) {
     // A message above the rows the transcript shows: show from it down. The render runs before the next frame.
@@ -169,10 +214,7 @@ function show(entryId, jump, quiet) {
 
             if (!found) {
                 if (!quiet) {
-                    notify(
-                        "info",
-                        "That message is in earlier history: use “Show earlier messages” at the top.",
-                    );
+                    notify("info", missingWhy(entryId));
                 }
 
                 return resolve(false);
@@ -184,19 +226,334 @@ function show(entryId, jump, quiet) {
                 : found;
 
             // A long one from its top, where it starts: centered, its middle would show, and what was found may be above.
-            const tall = element.getBoundingClientRect().height > innerHeight / 2;
+            const scroller = element.closest(".scroller");
             const still = document.documentElement.dataset.motion === "reduced";
 
-            element.scrollIntoView({
-                block: tall ? "start" : "center",
-                behavior: still ? "auto" : "smooth",
-            });
-            element.classList.remove("flash");
+            if (scroller) {
+                const rect = element.getBoundingClientRect();
+                const box = scroller.getBoundingClientRect();
+                const tall = rect.height > box.height / 2;
+                const offset = tall ? 16 : Math.max(16, (box.height - rect.height) / 2);
+                const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+                const target = Math.max(
+                    0,
+                    Math.min(max, scroller.scrollTop + (rect.top - box.top) - offset),
+                );
+                const distance = target - scroller.scrollTop;
+
+                if (still) {
+                    scroller.scrollTop = target;
+                } else if (Math.abs(distance) > box.height * 1.5) {
+                    // Long-distance jump: reposition beside the target first, then glide locally so the cue lands in view.
+                    const local = Math.min(180, Math.round(box.height * 0.25));
+
+                    scroller.scrollTop = Math.max(
+                        0,
+                        Math.min(max, target - Math.sign(distance) * local),
+                    );
+                    scroller.scrollTo({ top: target, behavior: "smooth" });
+                } else {
+                    scroller.scrollTo({ top: target, behavior: "smooth" });
+                }
+            } else {
+                const tall = element.getBoundingClientRect().height > innerHeight / 2;
+
+                element.scrollIntoView({
+                    block: tall ? "start" : "center",
+                    behavior: still ? "auto" : "smooth",
+                });
+            }
+
+            for (const prior of (scroller ?? document).querySelectorAll(".flash:not(.step)")) {
+                prior.classList.remove("flash");
+            }
+
             void element.offsetWidth;
             element.classList.add("flash");
             resolve(true);
         }),
     );
+}
+
+/** How many entries a page of earlier history holds (`app.history`), and how many contiguous pages a jump tries before seeking directly. */
+const HISTORY_PAGE = 400;
+
+/**
+ * Resolve a target entry id inside an ordered list of entries to a renderable transcript row id.
+ * Tool results render inside their calling assistant entry, so they resolve to `{ rowId, callId, found: true }`.
+ */
+function resolveTarget(entries, entryId) {
+    const entry = entries.find((each) => each && each.id === entryId);
+
+    if (!entry) {
+        return { found: false };
+    }
+
+    if (entry.kind === "toolResult" && entry.callId) {
+        const owner = entries.find(
+            (each) =>
+                each &&
+                each.kind === "assistant" &&
+                Array.isArray(each.blocks) &&
+                each.blocks.some((block) => block.type === "toolCall" && block.id === entry.callId),
+        );
+
+        if (owner) {
+            return { rowId: owner.id, callId: entry.callId, found: true };
+        }
+
+        return { found: false, needsOwner: true, callId: entry.callId };
+    }
+
+    if (isRow(entry)) {
+        return { rowId: entry.id, found: true };
+    }
+
+    return { found: false };
+}
+
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+const activeEntriesOf = (view) => view.order.map((id) => view.entries.get(id)).filter(Boolean);
+
+const firstRowOf = (view) => activeEntriesOf(view).find((each) => isRow(each));
+
+/**
+ * Jump to any authorized historical or active entry in the current session, including `toolResult` entries,
+ * with `GET /api/c/:id/history?around=<entryId>` for entries before the loaded transcript.
+ */
+export async function jumpToHistoricalEntry(entryId) {
+    if (!Number.isInteger(entryId) || entryId <= 0) {
+        return false;
+    }
+
+    closeSheet();
+    const jump = ++jumps;
+    const { conversationId } = store.state;
+    const current = () => jump === jumps && store.state.conversationId === conversationId;
+
+    const finish = async (rowId, callId) => {
+        if (!current()) {
+            return false;
+        }
+
+        if (callId !== undefined) {
+            // Wait one frame after mounting new history/items so Preact's post-paint `useEffect`
+            // listeners (`pocket:reveal-call`) are registered before dispatching.
+            await nextFrame();
+
+            if (!current()) {
+                return false;
+            }
+
+            document.dispatchEvent(
+                new CustomEvent("pocket:reveal-call", { detail: { entryId: rowId, callId } }),
+            );
+        }
+
+        const pending = jumpToEntry(rowId);
+        const afterJump = jumps;
+        const ok = await pending;
+
+        if (
+            ok &&
+            callId !== undefined &&
+            jumps === afterJump &&
+            store.state.conversationId === conversationId
+        ) {
+            const findOpenStep = () =>
+                [...document.querySelectorAll(".step.open[data-call-id]")].find(
+                    (node) => node.dataset.callId === callId,
+                );
+            let step = findOpenStep();
+
+            if (!step) {
+                document.dispatchEvent(
+                    new CustomEvent("pocket:reveal-call", { detail: { entryId: rowId, callId } }),
+                );
+                await nextFrame();
+                await nextFrame();
+
+                if (jumps !== afterJump || store.state.conversationId !== conversationId) {
+                    return ok;
+                }
+
+                step =
+                    findOpenStep() ??
+                    [...document.querySelectorAll(".step[data-call-id]")].find(
+                        (node) => node.dataset.callId === callId,
+                    );
+            }
+
+            if (step) {
+                const tall = step.getBoundingClientRect().height > innerHeight / 2;
+                const still = document.documentElement.dataset.motion === "reduced";
+
+                step.scrollIntoView({
+                    block: tall ? "start" : "center",
+                    behavior: still ? "auto" : "smooth",
+                });
+                step.classList.remove("flash");
+                void step.offsetWidth;
+                step.classList.add("flash");
+            }
+        }
+
+        return ok;
+    };
+
+    try {
+        // 1. Active context (`view.order` / `view.entries`).
+        const { view } = store.state;
+
+        if (view.order.includes(entryId)) {
+            if (!isLoaded(view, entryId)) {
+                await loadEarlier({ from: entryId });
+
+                if (!current()) {
+                    return false;
+                }
+            }
+
+            let active = activeEntriesOf(store.state.view);
+            let target = resolveTarget(active, entryId);
+
+            if (target.needsOwner && loadedFrom(store.state.view) > 0) {
+                await loadEarlier();
+
+                if (!current()) {
+                    return false;
+                }
+
+                active = activeEntriesOf(store.state.view);
+                target = resolveTarget(active, entryId);
+            }
+
+            if (target.found) {
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        // 2. Already-loaded earlier history (`store.state.history`).
+        const existingHistory = Array.isArray(store.state.history) ? store.state.history : [];
+
+        if (existingHistory.length > 0) {
+            const combined = [...existingHistory, ...activeEntriesOf(store.state.view)];
+            const target = resolveTarget(combined, entryId);
+
+            if (target.found) {
+                if (loadedFrom(store.state.view) > 0) {
+                    await loadEarlier();
+
+                    if (!current()) {
+                        return false;
+                    }
+                }
+
+                const firstRow = firstRowOf(store.state.view);
+
+                if (firstRow && store.state.transcriptFrom !== firstRow.id) {
+                    store.set({ transcriptFrom: firstRow.id });
+                    await nextFrame();
+                }
+
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        // 3. A window around the entry. Within HISTORY_PAGE entries of the active context, it reaches that
+        // context, so the transcript stays continuous; further back it is detached.
+        const firstActiveId = store.state.view.order[0];
+
+        // History mounts only above a fully loaded active context.
+        if (firstActiveId !== undefined && loadedFrom(store.state.view) > 0) {
+            await loadEarlier({ from: firstActiveId });
+
+            if (!current()) {
+                return false;
+            }
+
+            const target = resolveTarget(activeEntriesOf(store.state.view), entryId);
+
+            if (target.found) {
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        const joined =
+            firstActiveId !== undefined &&
+            entryId < firstActiveId &&
+            firstActiveId - entryId <= HISTORY_PAGE;
+        let windowEntries = await actions.historyAround(
+            entryId,
+            joined ? firstActiveId : undefined,
+        );
+
+        if (!current()) {
+            return false;
+        }
+
+        if (Array.isArray(windowEntries) && windowEntries.length > 0) {
+            const active = activeEntriesOf(store.state.view);
+            let target = resolveTarget([...windowEntries, ...active], entryId);
+
+            // A tool result's assistant can lie just before the window: fetch one older page.
+            if (target.needsOwner && windowEntries[0].id > 1) {
+                const older = await actions.history(windowEntries[0].id);
+
+                if (!current()) {
+                    return false;
+                }
+
+                if (Array.isArray(older) && older.length > 0) {
+                    windowEntries = [...older, ...windowEntries];
+                    target = resolveTarget([...windowEntries, ...active], entryId);
+                }
+            }
+
+            if (target.found) {
+                const firstId = Math.min(target.rowId, entryId);
+                const lastId = Math.max(target.rowId, entryId);
+                const start = Math.max(
+                    0,
+                    windowEntries.findIndex((each) => each.id === firstId) - 15,
+                );
+                const lastIndex = windowEntries.findIndex((each) => each.id === lastId);
+                const end = joined || lastIndex === -1 ? windowEntries.length : lastIndex + 25;
+                const history = windowEntries.slice(start, end);
+                const firstRow = firstRowOf(store.state.view);
+
+                store.set({
+                    history,
+                    historyMeta: {
+                        detached: !joined,
+                        aroundEntryId: entryId,
+                        hasOlder: (history[0]?.id ?? 0) > 1,
+                    },
+                    ...(firstRow ? { transcriptFrom: firstRow.id } : {}),
+                });
+                await nextFrame();
+
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        if (!current()) {
+            return false;
+        }
+
+        notify("info", "That historical entry is not available in this session.");
+
+        return false;
+    } catch {
+        if (!current()) {
+            return false;
+        }
+
+        notify("info", "That historical entry is not available in this session.");
+
+        return false;
+    }
 }
 
 /** Chat text with `@Name` mentions of known people highlighted (and the reader's own name more so). */
@@ -251,14 +608,14 @@ class ChatLine extends Component {
     shouldComponentUpdate(next) {
         const now = this.props;
 
-        return !["message", "grouped", "open", "pinned", "users", "me", "steer"].every(
+        return !["message", "grouped", "open", "pinned", "fresh", "users", "me", "steer"].every(
             (key) => now[key] === next[key],
         );
     }
 
-    render({ message, grouped, open, pinned, users, me, steer, onSelect }) {
+    render({ message, grouped, open, pinned, fresh, users, me, steer, onSelect }) {
         if (message.kind === "event") {
-            return html`<div class="chat-event">
+            return html`<div class=${`chat-event ${fresh ? "chat-fresh" : ""}`}>
                 <span style=${`color:${personColor(message.userId)}`}>${message.userId === me?.id ? "You" : senderName(message, users)}</span> ${message.text} · ${clock(message.at)}
             </div>`;
         }
@@ -267,7 +624,7 @@ class ChatLine extends Component {
 
         return html`<div
             data-chat=${message.id}
-            class=${`chat-msg ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${open ? "open" : ""} ${message.mentions?.includes(me?.id) ? "mentions-me" : ""}`}
+            class=${`chat-msg ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${open ? "open" : ""} ${fresh ? "chat-fresh" : ""} ${message.mentions?.includes(me?.id) ? "mentions-me" : ""}`}
             style=${`--who:${personColor(message.userId)}`}
         >
             ${
@@ -281,10 +638,29 @@ class ChatLine extends Component {
             ${
                 message.quote &&
                 html`<button class="chat-quote" onClick=${() => jumpToEntry(message.quote.entryId)}>
-                    ${message.quote.text}
+                    <span class="chat-quote-text">${message.quote.text}</span>
                 </button>`
             }
-            <div class="chat-text" onClick=${() => collab() && onSelect(open ? null : message.id)}>
+            <div
+                class="chat-text"
+                role=${collab() ? "button" : undefined}
+                tabindex=${collab() ? 0 : undefined}
+                aria-expanded=${collab() ? open : undefined}
+                onClick=${() => collab() && onSelect(open ? null : message.id)}
+                onKeyDown=${(event) => {
+                    if (!collab() || event.target !== event.currentTarget) {
+                        return;
+                    }
+
+                    if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelect(open ? null : message.id);
+                    } else if (event.key === "Escape" && open) {
+                        event.stopPropagation();
+                        onSelect(null);
+                    }
+                }}
+            >
                 <${MessageText}
                     text=${message.text}
                     mentions=${message.mentions}
@@ -292,9 +668,8 @@ class ChatLine extends Component {
                     me=${me}
                 />
             </div>
-            ${
-                open &&
-                html`<div class="chat-actions">
+            <${Collapse} open=${open} ms=${130} className="chat-actions-wrap">
+                ${() => html`<div class="chat-actions">
                     ${
                         steer &&
                         html`<button
@@ -320,8 +695,8 @@ class ChatLine extends Component {
                     >
                         Copy
                     </button>
-                </div>`
-            }
+                </div>`}
+            <//>
         </div>`;
     }
 }
@@ -334,18 +709,27 @@ function mentionQuery(value, caret) {
     return match ? { query: match[2], start: caret - match[2].length - 1 } : null;
 }
 
+// Leaving Chat and coming back must not lose a pending send, or an edit that replaced it with the same words.
+const chatSends = new Map();
+// A send that did not go, by its box: sent again with the same words and quote, it keeps its request id, so the server
+// gives back the first one when its answer was lost on the way, instead of storing it twice.
+const chatRequests = new Map();
+
 /** The chat. `focus` puts the caret in its box on desktops: not when a reload brings back the People panel. */
-function ChatTab({ highlight, focus }) {
-    const { chat, me, users, conversationId, chatQuote, view } = store.state;
+function ChatTab({ highlight, focus, leaving = false }) {
+    const { chat, me, users, conversationId, chatQuote, view, presence } = store.state;
     const draftKey = `chat-${conversationId}`;
+    const sendKey = `${me?.id}:${conversationId}`;
     const [text, setText] = useState(() => drafts.get(draftKey));
-    const [sending, setSending] = useState(false);
+    const [sending, setSending] = useState(() => chatSends.get(sendKey));
     const [selected, setSelected] = useState(highlight ?? null);
     const [mention, setMention] = useState(null);
     const [mentionPick, setMentionPick] = useState(0);
     const [hasNew, setHasNew] = useState(false);
+    const [jumpShown, jumpLeaving] = usePresence(hasNew ? true : null, 150);
     const log = useRef(null);
     const box = useRef(null);
+    const mentions = useRef(null);
     const pinned = new Set((view.pins ?? []).map((pin) => pin.chatId).filter(Boolean));
 
     // The newest message, not the count: the chat keeps its last 500, so the count stops changing.
@@ -353,8 +737,13 @@ function ChatTab({ highlight, focus }) {
     const seenNewest = useRef(newest);
     const highlighted = useRef(false);
 
-    useEffect(() => markChatRead(), [newest]);
-    useEffect(() => chatLogShown(), []);
+    // A message that comes while the panel or sheet slides out stays new.
+    useEffect(() => {
+        if (!leaving) {
+            markChatRead();
+        }
+    }, [newest, leaving]);
+    useLayoutEffect(() => (leaving ? undefined : chatLogShown()), [leaving]);
     // Whether the log follows its newest message, and where it last put itself: a scroll to anywhere else is the reader's.
     const follow = useRef({ on: !highlight, at: -1 });
 
@@ -457,6 +846,12 @@ function ChatTab({ highlight, focus }) {
     }, [text]);
 
     const update = (value, caret = value.length) => {
+        const pending = chatSends.get(sendKey);
+
+        if (pending) {
+            pending.edited = true;
+        }
+
         setText(value);
         drafts.set(draftKey, value);
         typing(value.trim() === "" ? null : "chat");
@@ -476,6 +871,32 @@ function ChatTab({ highlight, focus }) {
     const activeMention =
         candidates.length > 0 ? Math.max(0, Math.min(mentionPick, candidates.length - 1)) : 0;
 
+    const listId = `chat-mentions-${conversationId}`;
+
+    useLayoutEffect(() => {
+        const list = mentions.current;
+
+        if (!list) {
+            return undefined;
+        }
+
+        // The roster can push the whole box offscreen. Keep it in view, then scroll just the choices.
+        const panel = list.closest(".people-content");
+
+        const reveal = () => {
+            panel.scrollTop = panel.scrollHeight;
+            list.children[activeMention]?.scrollIntoView({ block: "nearest" });
+        };
+
+        const resize = new ResizeObserver(reveal);
+
+        resize.observe(panel);
+        resize.observe(list);
+        reveal();
+
+        return () => resize.disconnect();
+    }, [mention, activeMention, candidates.length]);
+
     const pick = (user) => {
         const element = box.current;
         const caret = element?.selectionStart ?? text.length;
@@ -492,32 +913,86 @@ function ChatTab({ highlight, focus }) {
     };
 
     const send = async () => {
-        if (text.trim() === "" || sending) {
+        if (text.trim() === "" || chatSends.has(sendKey)) {
             return;
         }
 
-        setSending(true);
-        const ok = await attempt(() => actions.chat(text, chatQuote));
+        const quoted = chatQuote?.entryId ?? null;
+        const kept = chatRequests.get(sendKey);
+        const request =
+            kept?.text === text && kept.quoted === quoted ? kept : { text, quoted, id: uid() };
 
-        setSending(false);
+        chatRequests.set(sendKey, request);
+        const pending = {
+            text,
+            edited: false,
+            result: attempt(() => actions.chat(text, chatQuote, request.id)),
+        };
 
-        if (ok) {
-            follow.current.on = true;
-            setHasNew(false);
-            update("");
-            store.set({ chatQuote: null });
+        chatSends.set(sendKey, pending);
+        setSending(pending);
+        const ok = await pending.result;
 
-            if (!coarse) {
-                box.current?.focus();
+        chatSends.delete(sendKey);
+
+        if (ok && chatRequests.get(sendKey) === request) {
+            chatRequests.delete(sendKey);
+        }
+
+        if (ok && store.state.me?.id === me?.id) {
+            if (!pending.edited && drafts.get(draftKey) === text) {
+                drafts.set(draftKey, "");
+            }
+
+            if (chatQuote && store.state.chatQuote === chatQuote) {
+                store.set({ chatQuote: null });
             }
         }
     };
 
-    return html`<div class="chat-label">
-        <${Icon} name="eye" size=${12} />Side chat · Pi does not see this chat.
-    </div>
-    <div class="chat-log" ref=${log}>
-        ${chat.length === 0 && html`<div class="muted">No messages yet.</div>`}
+    // Only the box still showing this send should react to its answer.
+    useLayoutEffect(() => {
+        if (!sending) {
+            return;
+        }
+
+        sending.result.then((ok) => {
+            if (!box.current) {
+                return;
+            }
+
+            setSending(undefined);
+
+            if (!ok) {
+                return;
+            }
+
+            follow.current.on = true;
+            setHasNew(false);
+
+            if (!sending.edited && text === sending.text) {
+                setText("");
+                setMention(null);
+                typing(null);
+            }
+
+            if (!coarse && document.activeElement === document.body) {
+                box.current.focus();
+            }
+        });
+    }, [sending]);
+
+    return html`<div class="chat-log" ref=${log}>
+        ${
+            chat.every((message) => message.kind === "event") &&
+            html`<div class="people-empty">
+                <${Icon} name="chat" size=${18} />
+                <span>No messages yet</span>
+                <p class="muted small">
+                    Talk here with the people in this session. Pi does not see this chat.
+                </p>
+            </div>`
+        }
         ${chat.map((message, index) => {
             const previous = chat[index - 1];
             const grouped =
@@ -533,6 +1008,7 @@ function ChatTab({ highlight, focus }) {
                 grouped=${grouped}
                 open=${selected === message.id}
                 pinned=${pinned.has(message.id)}
+                fresh=${isLiveChat(conversationId, message.id)}
                 users=${users}
                 me=${me}
                 steer=${canSteer()}
@@ -541,10 +1017,12 @@ function ChatTab({ highlight, focus }) {
         })}
     </div>
     ${
-        hasNew &&
+        jumpShown &&
         html`<button
             type="button"
-            class="chat-jump button small"
+            class=${`chat-jump button small ${jumpLeaving ? "leaving" : ""}`}
+            disabled=${jumpLeaving}
+            inert=${jumpLeaving || undefined}
             onClick=${() => {
                 follow.current.on = true;
                 setHasNew(false);
@@ -555,93 +1033,112 @@ function ChatTab({ highlight, focus }) {
         </button>`
     }
     <${TypingLine} where="chat" />
-    ${
-        chatQuote &&
-        html`<div class="quote-draft">
-            <span class="muted small">Discussing</span> <span class="quote-text">${chatQuote.text}</span>
-            <button
-                class="icon-button small"
-                aria-label="Stop quoting"
-                onClick=${() => store.set({ chatQuote: null })}
+    <${Collapse} open=${Boolean(chatQuote)} ms=${140} animateOnMount=${false}>
+        ${() =>
+            chatQuote &&
+            html`<div class="quote-draft">
+                <span class="muted small">Discussing</span> <span class="quote-text">${chatQuote.text}</span>
+                <button
+                    class="icon-button small"
+                    aria-label="Stop quoting"
+                    onClick=${() => store.set({ chatQuote: null })}
+                >
+                    <${Icon} name="close" size=${12} />
+                </button>
+            </div>`}
+    <//>
+    <div class="chat-entry">
+        ${
+            mention &&
+            candidates.length === 0 &&
+            html`<div class="mention-list mention-none" role="status">
+                No one matches “${mention.query}”.
+            </div>`
+        }
+        ${
+            candidates.length > 0 &&
+            html`<div
+                class="mention-list"
+                id=${listId}
+                role="listbox"
+                aria-label="Mention someone"
+                ref=${mentions}
             >
-                <${Icon} name="close" size=${12} />
+                ${candidates.map(
+                    (user, index) =>
+                        html`<button
+                            key=${user.id}
+                            id=${`${listId}-${index}`}
+                            type="button"
+                            role="option"
+                            aria-selected=${index === activeMention}
+                            class=${`list-item ${index === activeMention ? "on" : ""}`}
+                            onMouseMove=${() => index !== activeMention && setMentionPick(index)}
+                            onMouseDown=${(event) => event.preventDefault()}
+                            onClick=${() => pick(user)}
+                        >
+                            <span>
+                                <${Avatar} person=${user} size=${20} /> ${user.name}
+                            </span>
+                            <span class="muted small">${whereIs(user, presence)}</span>
+                        </button>`,
+                )}
+            </div>`
+        }
+        <div class="chat-compose">
+            <textarea
+                ref=${box}
+                rows="1"
+                maxlength="4000"
+                aria-controls=${candidates.length ? listId : undefined}
+                aria-activedescendant=${candidates.length ? `${listId}-${activeMention}` : undefined}
+                value=${text}
+                placeholder=${collab() ? "Message… @ to mention" : "Message the people here…"}
+                onInput=${(event) => update(event.currentTarget.value, event.currentTarget.selectionStart)}
+                onKeyDown=${(event) => {
+                    if (candidates.length > 0 && !event.isComposing) {
+                        const move = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+
+                        if (move !== undefined) {
+                            event.preventDefault();
+                            setMentionPick(
+                                (activeMention + move + candidates.length) % candidates.length,
+                            );
+
+                            return;
+                        }
+
+                        if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+                            event.preventDefault();
+                            pick(candidates[activeMention]);
+
+                            return;
+                        }
+                    }
+
+                    if (event.key === "Escape" && mention) {
+                        event.stopPropagation();
+                        setMention(null);
+
+                        return;
+                    }
+
+                    if (event.key === "Enter" && !event.shiftKey && !coarse && !event.isComposing) {
+                        event.preventDefault();
+                        send();
+                    }
+                }}
+                enterkeyhint=${coarse ? "enter" : "send"}
+            ></textarea>
+            <button
+                class="round send"
+                aria-label="Send"
+                disabled=${text.trim() === "" || Boolean(sending)}
+                onClick=${send}
+            >
+                ${sending ? html`<${Spinner} />` : html`<${Icon} name="send" size=${18} />`}
             </button>
-        </div>`
-    }
-    ${
-        candidates.length > 0 &&
-        html`<div class="mention-list" role="listbox" aria-label="Mention someone">
-            ${candidates.map(
-                (user, index) =>
-                    html`<button
-                        key=${user.id}
-                        type="button"
-                        role="option"
-                        aria-selected=${index === activeMention}
-                        class=${`list-item ${index === activeMention ? "on" : ""}`}
-                        onMouseMove=${() => index !== activeMention && setMentionPick(index)}
-                        onMouseDown=${(event) => event.preventDefault()}
-                        onClick=${() => pick(user)}
-                    >
-                        <span>
-                            <span class="avatar" style=${`--who:${personColor(user.id)};width:20px;height:20px`}>${initials(user.name)}</span> ${user.name}
-                        </span>
-                        <span class="muted small">${user.online ? "online" : ""}</span>
-                    </button>`,
-            )}
-        </div>`
-    }
-    <div class="chat-compose">
-        <textarea
-            ref=${box}
-            rows="1"
-            maxlength="4000"
-            value=${text}
-            placeholder=${collab() ? "Message… @ to mention" : "Message the people here…"}
-            onInput=${(event) => update(event.currentTarget.value, event.currentTarget.selectionStart)}
-            onKeyDown=${(event) => {
-                if (candidates.length > 0 && !event.isComposing) {
-                    const move = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-
-                    if (move !== undefined) {
-                        event.preventDefault();
-                        setMentionPick(
-                            (activeMention + move + candidates.length) % candidates.length,
-                        );
-
-                        return;
-                    }
-
-                    if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
-                        event.preventDefault();
-                        pick(candidates[activeMention]);
-
-                        return;
-                    }
-                }
-
-                if (event.key === "Escape" && mention) {
-                    event.stopPropagation();
-                    setMention(null);
-
-                    return;
-                }
-
-                if (event.key === "Enter" && !event.shiftKey && !coarse && !event.isComposing) {
-                    event.preventDefault();
-                    send();
-                }
-            }}
-            enterkeyhint=${coarse ? "enter" : "send"}
-        ></textarea>
-        <button
-            class="round send"
-            aria-label="Send"
-            disabled=${text.trim() === "" || sending}
-            onClick=${send}
-        >
-            ${sending ? html`<${Spinner} />` : html`<${Icon} name="send" size=${18} />`}
-        </button>
+        </div>
     </div>`;
 }
 
@@ -651,9 +1148,11 @@ function PinsTab({ onShowChat }) {
     const by = (id) => users.find((user) => user.id === id)?.name ?? "someone";
 
     if (pins.length === 0) {
-        return html`<p class="muted">
-            Nothing pinned yet. Pin a reply of Pi's or a chat message to keep it at hand for everyone here.
-        </p>`;
+        return html`<div class="people-empty">
+            <${Icon} name="pin" size=${18} />
+            <span>Nothing pinned yet</span>
+            <p class="muted small">Pin a reply or chat message to save it here.</p>
+        </div>`;
     }
 
     return html`<div class="pin-list">
@@ -671,7 +1170,7 @@ function PinsTab({ onShowChat }) {
                             ${pin.author}
                         </span>
                         <span class="muted">
-                            ${pin.chatId ? "in chat" : "in the conversation"} · pinned by ${by(pin.by)} ${timeAgo(pin.at)}
+                            ${pin.chatId ? "in chat" : "in the conversation"} · pinned by ${by(pin.by)} ${ago(pin.at)}
                         </span>
                     </div>
                     <div class="pin-text">${pin.text}</div>
@@ -724,27 +1223,26 @@ function NotesTab() {
     };
 
     return html`<p class="muted small">
-        One page of notes for everyone here: the plan, decisions, who does what. Pi does not see it unless you send it.
+        Shared with everyone here. Pi doesn’t see this unless you send it.
     </p>
     ${error && html`<div class="error-box small" role="status">${NOTES_WARNINGS[error]}</div>`}
-    ${
-        changedMeanwhile &&
-        html`<div class="error-box small">
-            ${by ?? "Someone"} saved the notes while you were editing. <button
-                class="link small"
-                disabled=${Boolean(saving)}
-                onClick=${discard}
-            >
-                Use theirs
-            </button> · <button
-                class="link small"
-                disabled=${Boolean(saving)}
-                onClick=${() => save(notes.rev)}
-            >
-                Keep mine
-            </button>
-        </div>`
-    }
+    <${Collapse} open=${changedMeanwhile} ms=${140}>
+        ${() => html`<div class="error-box small notes-conflict" role="status">
+            <span>${by ?? "Someone"} saved the notes while you were editing.</span>
+            <span class="notes-conflict-actions">
+                <button class="button small" disabled=${Boolean(saving)} onClick=${discard}>
+                    Use theirs
+                </button>
+                <button
+                    class="button small primary"
+                    disabled=${Boolean(saving)}
+                    onClick=${() => save(notes.rev)}
+                >
+                    Keep mine
+                </button>
+            </span>
+        </div>`}
+    <//>
     <textarea
         class="notes"
         rows="10"
@@ -754,9 +1252,9 @@ function NotesTab() {
         onInput=${(event) =>
             notesDrafts.edit(me.id, conversationId, event.currentTarget.value, notes.rev)}
     ></textarea>
-    <div class="row">
+    <div class=${`row notes-actions${editing ? " editing" : ""}`}>
         <span class="muted small grow">
-            ${by ? `Saved by ${by} ${timeAgo(notes.at)}` : "Not saved yet"}
+            ${by ? `Saved by ${by} ${ago(notes.at)}` : "Not saved yet"}
             ${editing ? " · unsaved changes" : ""}
         </span>
         ${
@@ -777,9 +1275,9 @@ function NotesTab() {
             </button>`
         }
         <button
-            class="button small primary"
-            disabled=${!editing || saving || changedMeanwhile}
-            onClick=${() => save()}
+            class=${`button small ${editing ? "primary" : ""}`}
+            aria-disabled=${!editing || saving || changedMeanwhile ? "true" : null}
+            onClick=${() => editing && !saving && !changedMeanwhile && save()}
         >
             ${saving ? "Saving…" : "Save"}
         </button>
@@ -788,11 +1286,50 @@ function NotesTab() {
 
 /** The session's people and the same take-turns shortcut as the menu, with its driver permissions. */
 function PeopleRoster() {
-    const { presence, users, me, view } = store.state;
+    const { presence, users, me, view, conversationId } = store.state;
+    const [open, setOpen] = useState(false);
     const turns = view.turns;
-    const driver = users.find((person) => person.id === turns?.driver)?.name ?? "No one";
     const canToggle = canToggleTurns();
+    const others = presence.filter((person) => person.id !== me?.id);
+    const foldId = `people-fold-${conversationId}`;
+    const names =
+        others.length === 0
+            ? "Only you"
+            : others.length <= 2
+              ? others.map((person) => person.name).join(", ")
+              : `${others[0].name}, ${others[1].name} +${others.length - 2}`;
 
+    return html`<button
+        type="button"
+        class="people-summary"
+        aria-expanded=${open}
+        aria-controls=${foldId}
+        onClick=${() => setOpen(!open)}
+    >
+        <span class="people-stack" aria-hidden="true">
+            ${presence
+                .slice(0, 4)
+                .map((person) => html`<${Avatar} key=${person.id} person=${person} size=${24} />`)}
+        </span>
+        <span class="people-summary-text">${names}</span>
+        <span class="people-summary-hint">${open ? "Hide" : "Show"}</span>
+        <${Icon} name="chevron" size=${12} stroke=${2.2} class="people-summary-caret" />
+    </button>
+    <div id=${foldId} class=${`people-fold ${open ? "open" : ""}`}>
+        <div class="people-fold-slot people-fold-roster">
+            <div class="people-fold-clip">
+                ${PeopleList({ presence, users, me })}
+            </div>
+        </div>
+        <div class=${`people-fold-slot people-fold-turns ${turns?.on ? "on" : ""}`}>
+            <div class="people-fold-clip">
+                ${PeopleTurns({ turns, presence, users, me, canToggle })}
+            </div>
+        </div>
+    </div>`;
+}
+
+function PeopleList({ presence, users, me }) {
     return html`<div class="people-roster">
         ${presence.map((person) => {
             const role = users.find((user) => user.id === person.id)?.role;
@@ -826,50 +1363,112 @@ function PeopleRoster() {
                 <span class="people-role">${roleLabel}</span>
             </div>`;
         })}
-    </div>
-    ${
+    </div>`;
+}
+
+function PeopleTurns({ turns, presence, users, me, canToggle }) {
+    const name = (id) => users.find((person) => person.id === id)?.name ?? "someone";
+    const mine = turns?.on && turns.driver === me?.id;
+    const asks = turns?.on ? (turns.asks ?? []) : [];
+    const alone = !turns?.on && !presence.some((person) => person.id !== me?.id);
+    const driverHere = presence.some((person) => person.id === turns?.driver);
+    const title = !turns?.on
+        ? "Take turns"
+        : mine
+          ? "You're driving"
+          : turns.driver === undefined
+            ? "No one is driving"
+            : `${name(turns.driver)} is driving${driverHere ? "" : " (away)"}`;
+    // On a phone the sheet covers the composer's bar, which also shows the request.
+    const ask = mine
+        ? asks.length > 0 &&
+          `${asks.map(name).join(", ")} ${asks.length === 1 ? "asks" : "ask"} to drive`
+        : asks.includes(me?.id) && "You asked to drive";
+
+    return (
         collab() &&
-        html`<div class="people-turns">
+        html`<div class=${`people-turns ${turns?.on ? "on" : ""}`}>
             <span class="grow">
-                <span class="people-turns-title">
-                    ${turns?.on ? `${driver} is driving` : "Take turns"}
-                </span>
-                <span class="people-turns-hint">
-                    ${turns?.on ? "Only the driver can send to Pi" : "One person drives Pi at a time"}
-                </span>
+                <span class="people-turns-title">${title}</span>
+                ${
+                    ask
+                        ? html`<span class="people-turns-ask" role="status">${ask}</span>`
+                        : html`<span class="people-turns-hint">
+                              ${
+                                  turns?.on
+                                      ? "Only the driver can send to Pi"
+                                      : alone
+                                        ? "When others are here, one person drives Pi at a time"
+                                        : "One person drives Pi at a time"
+                              }
+                          </span>`
+                }
             </span>
             ${
-                canToggle &&
-                html`<button
-                    class=${`button small ${turns?.on ? "" : "primary"}`}
-                    onClick=${() => attempt(() => actions.turns(turns?.on ? "off" : "on"))}
-                >
-                    ${turns?.on ? "Turn off" : "Start"}
-                </button>`
+                ((mine && asks.length > 0) || (canToggle && !alone)) &&
+                html`<span class="people-turns-actions">
+                    ${
+                        mine &&
+                        asks.length > 0 &&
+                        html`<button
+                            class="button small primary"
+                            aria-label=${`Hand over to ${name(asks[0])}`}
+                            onClick=${() => attempt(() => actions.turns("handover", asks[0]))}
+                        >
+                            Hand over
+                        </button>`
+                    }
+                    ${
+                        canToggle &&
+                        !alone &&
+                        html`<button
+                            class=${`button small ${turns?.on ? "" : "primary"}`}
+                            onClick=${() => attempt(() => actions.turns(turns?.on ? "off" : "on"))}
+                        >
+                            ${turns?.on ? "Turn off" : "Start"}
+                        </button>`
+                    }
+                </span>`
             }
         </div>`
-    }`;
+    );
 }
 
 /** Chat, pinned, and notes: the People sheet's on phones, the People panel's on wide screens. `ask` picks what shows first. */
-function PeopleTabs({ ask, focus }) {
+function PeopleTabs({ ask, focus, leaving = false }) {
     const { view, users } = store.state;
     const featured = view.pins?.at(-1);
     const pinnedBy = users.find((user) => user.id === featured?.by)?.name ?? "someone";
     const [tab, setTab] = useState(ask.tab ?? "chat");
+    const [switched, setSwitched] = useState(false);
     const [highlight, setHighlight] = useState(ask.highlight ?? null);
+    const tabsRef = useRef(null);
+    const tabSlide = useSlide(tabsRef, "button.on", "x", tab);
     const pins = view.pins?.length ?? 0;
     // Messages arriving while another tab is open: the top bar's badge counts them, and so does the tab.
     const unread = tab === "chat" ? 0 : chatUnread();
+
+    const pickTab = (next) => {
+        if (next !== tab) {
+            setSwitched(true);
+            setTab(next);
+        }
+    };
+
     const tabs = collab()
-        ? html`<div class="segmented tabs">
-            <button class=${tab === "chat" ? "on" : ""} onClick=${() => setTab("chat")}>
-                Chat${unread > 0 ? ` ${unread}` : ""}
+        ? html`<div class="segmented tabs has-slide" ref=${tabsRef}>
+            <${Slide} box=${tabSlide} axis="x" />
+            <button
+                class=${tab === "chat" ? "on" : ""}
+                aria-label=${unread > 0 ? `Chat, ${unread} new` : null}
+                onClick=${() => pickTab("chat")}
+            >
+                Chat${unread > 0 && html`<span class="tab-unread">${unread}</span>`}
             </button>
-            <button class=${tab === "pins" ? "on" : ""} onClick=${() => setTab("pins")}>
+            <button class=${tab === "pins" ? "on" : ""} onClick=${() => pickTab("pins")}>
                 Pinned${pins > 0 ? ` ${pins}` : ""}
             </button>
-            <button class=${tab === "notes" ? "on" : ""} onClick=${() => setTab("notes")}>
+            <button class=${tab === "notes" ? "on" : ""} onClick=${() => pickTab("notes")}>
                 Notes
             </button>
         </div>`
@@ -877,50 +1476,88 @@ function PeopleTabs({ ask, focus }) {
 
     return html`<div class="people-content">
         <${PeopleRoster} />
-        ${tabs}
-        ${
-            tab === "chat" &&
-            featured &&
-            html`<button
-                class="people-pin"
-                onClick=${() => (featured.entryId !== undefined ? jumpToEntry(featured.entryId) : setHighlight(featured.chatId))}
-            >
-                <${Icon} name="pin" size=${13} />
-                <span><b>Pinned by ${pinnedBy}</b> · ${featured.text}</span>
-            </button>`
-        }
-        ${
-            tab === "chat" &&
-            html`<${ChatTab} key=${highlight ?? "chat"} highlight=${highlight} focus=${focus} />`
-        }
-        ${
-            tab === "pins" &&
-            html`<${PinsTab}
-                onShowChat=${(chatId) => {
-                    setHighlight(chatId);
-                    setTab("chat");
-                }}
-            />`
-        }
-        ${tab === "notes" && html`<${NotesTab} />`}
+        <div class="people-tabs-row">
+            ${tabs}
+            ${
+                tab === "chat" &&
+                html`<div class="chat-label">
+                    <${Icon} name="eye" size=${12} />Side chat · hidden from Pi
+                </div>`
+            }
+        </div>
+        <${Collapse} open=${tab === "chat" && Boolean(featured)} ms=${140} animateOnMount=${false}>
+            ${() =>
+                featured &&
+                html`<button
+                    class="people-pin"
+                    onClick=${() => (featured.entryId !== undefined ? jumpToEntry(featured.entryId) : setHighlight(featured.chatId))}
+                >
+                    <${Icon} name="pin" size=${13} />
+                    <span><b>Pinned by ${pinnedBy}</b> · ${featured.text}</span>
+                </button>`}
+        <//>
+        <div
+            key=${tab}
+            class=${`people-tab-stage ${switched ? "switched" : ""}`}
+        >
+            ${
+                tab === "chat" &&
+                html`<${ChatTab}
+                    key=${highlight ?? "chat"}
+                    highlight=${highlight}
+                    focus=${focus}
+                    leaving=${leaving}
+                />`
+            }
+            ${
+                tab === "pins" &&
+                html`<${PinsTab}
+                    onShowChat=${(chatId) => {
+                        setHighlight(chatId);
+                        pickTab("chat");
+                    }}
+                />`
+            }
+            ${tab === "notes" && html`<${NotesTab} />`}
+        </div>
     </div>`;
 }
 
 export function ChatSheet() {
     // While the sheet animates out, the store has no sheet any more.
     const sheet = store.state.sheet ?? {};
+    const closing = Boolean(useContext(SheetInfo)?.closing);
 
     return html`<${Sheet}
         title="People"
         className="people-sheet"
+        size="list"
         onClose=${closeSheet}
         actions=${html`<span class="people-count">${store.state.presence.length}</span>`}
     >
-        <${PeopleTabs} ask=${sheet} focus=${true} />
+        <${PeopleTabs} ask=${sheet} focus=${true} leaving=${closing} />
     <//>`;
 }
 
-/** Esc in the panel leaves its field, and never counts toward the two that stop Pi. */
+// The panel's own controls go as it closes: the focus must not stay on them.
+function focusOpener() {
+    const opener = [
+        ...document.querySelectorAll(".topbar .people-button, .topbar .navigation-trigger"),
+    ].find((element) => element.offsetParent !== null);
+
+    if (opener) {
+        opener.focus();
+    } else {
+        document.activeElement?.blur();
+    }
+}
+
+function closeFromPanel() {
+    closePeople();
+    requestAnimationFrame(focusOpener);
+}
+
+/** Esc in the panel never counts toward the two that stop Pi. */
 function keepEscape(event) {
     if (event.key !== "Escape" || event.defaultPrevented) {
         return;
@@ -929,7 +1566,7 @@ function keepEscape(event) {
     event.preventDefault();
 
     if (event.currentTarget.contains(document.activeElement)) {
-        document.activeElement.blur();
+        focusOpener();
     }
 }
 
@@ -964,7 +1601,7 @@ export function PeoplePanel({ leaving = false }) {
                 class="icon-button"
                 aria-label="Close the People panel"
                 title="Close"
-                onClick=${closePeople}
+                onClick=${closeFromPanel}
             >
                 <${Icon} name="close" />
             </button>
@@ -974,6 +1611,7 @@ export function PeoplePanel({ leaving = false }) {
                 key=${`${conversationId}:${peopleAsk.n}`}
                 ask=${peopleAsk}
                 focus=${focus}
+                leaving=${leaving}
             />
         </div>
     </section>`;

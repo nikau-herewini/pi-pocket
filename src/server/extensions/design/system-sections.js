@@ -4,6 +4,8 @@ import {
     cssOf,
     groupsOf,
     matches,
+    SECTIONS,
+    sectionOf,
     millisecondsOf,
     pixelsOf,
     safeCss,
@@ -27,11 +29,12 @@ const EMPTY = {
     radii: ["No radius matches.", "This system has no corner radii yet."],
     shadows: ["No shadow matches.", "This system has no shadows yet."],
     motion: ["No motion token matches.", "This system has no motion yet."],
+    other: ["No token matches here.", "This system has no other tokens yet."],
 };
 
 const SCALES = {
-    spacing: { stepKind: "steps", size: "space", rolesNote: "where the system uses a step" },
-    radii: { stepKind: "scale", size: "sm", rolesNote: "by use, under the step each points at" },
+    spacing: { stepKind: "steps", size: "space" },
+    radii: { stepKind: "scale", size: "sm" },
 };
 
 const hexOf = (value) => {
@@ -168,13 +171,48 @@ export function createSystemSections(env, widgets) {
             .filter((group) => group.tokens.length > 0);
     }
 
+    function Empty({ ctx, section }) {
+        const found = SECTIONS.map((each) => ({
+            ...each,
+            count: ctx.query
+                ? ctx.model.tokens.filter(
+                      (token) => sectionOf(token) === each.id && matches(token, ctx.query),
+                  ).length
+                : 0,
+        })).filter((each) => each.id !== section && each.count > 0);
+
+        return html`<div class="dsy-empty muted">
+            <p>${EMPTY[section][ctx.query ? 0 : 1]}</p>
+            ${
+                found.length > 0 &&
+                html`<p class="dsy-empty-elsewhere">
+                    Other tabs have matches:
+                    ${found.map(
+                        (each) =>
+                            html`<button
+                                type="button"
+                                class="button small"
+                                key=${each.id}
+                                onClick=${() => {
+                                    env.setSection(each.id);
+                                    document.getElementById(`dsy-tab-${each.id}`)?.focus();
+                                }}
+                            >
+                                ${each.label} ${each.count}
+                            </button>`,
+                    )}
+                </p>`
+            }
+        </div>`;
+    }
+
     const listed =
         (section, render) =>
         ({ ctx }) => {
             const groups = groupsFor(ctx, section);
 
             return groups.length === 0
-                ? html`<p class="dsy-empty muted">${EMPTY[section][ctx.query ? 0 : 1]}</p>`
+                ? html`<${Empty} ctx=${ctx} section=${section} />`
                 : render(ctx, groups);
         };
 
@@ -439,11 +477,7 @@ export function createSystemSections(env, widgets) {
         )}
         ${
             palette.length > 0 &&
-            html`<${Group}
-                ctx=${ctx}
-                group=${together("palette", "Palette", palette, "primitive")}
-                note="the raw colors that roles point at"
-            >
+            html`<${Group} ctx=${ctx} group=${together("palette", "Palette", palette, "primitive")}>
                 ${palette.map((group) => html`<${Strip} key=${group.id} ctx=${ctx} group=${group} />`)}
             <//>`
         }
@@ -452,7 +486,6 @@ export function createSystemSections(env, widgets) {
             html`<${Group}
                 ctx=${ctx}
                 group=${together("components", "Component colors", components, "component")}
-                note="each component's own colors"
             >
                 ${components.map(
                     (group) =>
@@ -562,12 +595,6 @@ export function createSystemSections(env, widgets) {
         );
     };
 
-    const GROUP_NOTES = {
-        steps: "the scale that padding, margins, and gaps move in",
-        sizes: "heights and widths for controls, icons, and marks",
-        scale: "the corners: every role points at one of these",
-    };
-
     function ByStep({ ctx, group, steps, tile, size }) {
         const mode = ctx.modes[0];
         const px = (token) => pixelsOf(ctx.model.value(token.name, mode).value) ?? 0;
@@ -620,7 +647,7 @@ export function createSystemSections(env, widgets) {
     }
 
     function scaleGroups(ctx, groups, section, tile) {
-        const { stepKind, size, rolesNote } = SCALES[section];
+        const { stepKind, size } = SCALES[section];
 
         return groups.map(
             (group) =>
@@ -628,7 +655,6 @@ export function createSystemSections(env, widgets) {
                     key=${group.id}
                     ctx=${ctx}
                     group=${group}
-                    note=${GROUP_NOTES[group.kind] ?? (group.kind === "roles" ? rolesNote : "")}
                     bare=${groups.length === 1}
                 >
                     ${
@@ -1024,9 +1050,7 @@ export function createSystemSections(env, widgets) {
                 ${
                     !ctx.query &&
                     html`<p class="muted">
-                        A component is a button, a field, or a card, written once with the system's
-                        tokens, with each of its states (default, hover, focus, disabled, error). Pi
-                        reuses their markup in designs.
+                        ${"Reusable token-styled UI pieces (buttons, fields, cards) and their states for Pi to use in designs."}
                     </p>`
                 }
                 ${
@@ -1108,8 +1132,7 @@ export function createSystemSections(env, widgets) {
                 <${Ico} name="book" size=${28} />
                 <h3>No guidelines yet</h3>
                 <p class="muted">
-                    Guidelines are the rules in words: the voice, the layout, what to do and what
-                    not to do. Pi reads them before it designs.
+                    Voice, layout, and do/don't rules that Pi reads before designing.
                 </p>
                 ${
                     ctx.canEdit &&
@@ -1157,7 +1180,7 @@ export function createSystemSections(env, widgets) {
         motion: listed("motion", (ctx, groups) =>
             rowGroups(ctx, groups, MotionRow, { easing: easingOf(ctx) }),
         ),
-        other: ({ ctx }) => rowGroups(ctx, groupsFor(ctx, "other"), OtherRow),
+        other: listed("other", (ctx, groups) => rowGroups(ctx, groups, OtherRow)),
         components: Components,
         guidelines: Guidelines,
     };

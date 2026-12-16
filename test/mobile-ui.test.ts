@@ -2,7 +2,6 @@ import {
     type App,
     cleanUp,
     lastText,
-    modelTexts,
     newSession,
     openApp,
     owner,
@@ -14,15 +13,14 @@ import {
 } from "./helpers.ts";
 import { clickNavigation } from "./navigation-click.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import type { FauxResponseStep } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { Browsers } from "../src/server/browser.ts";
-import { BrowserError, Chromium } from "../src/server/browser/cdp.ts";
 import { findBrowser } from "../src/server/browser/discovery.ts";
 import type { BrowserPage } from "../src/server/browser/page.ts";
 import { VIEWPORTS } from "../src/server/browser/viewport.ts";
@@ -33,45 +31,6 @@ const chromium = findBrowser();
 const real = {
     skip: chromium === undefined ? "no Chromium-based browser on this machine" : false,
 } as const;
-
-/** "risky please" calls a tool, which Lancet Guard asks about; everything else is echoed. */
-const route: FauxResponseStep = (request) => {
-    const { text } = lastText(request as never);
-
-    if (text.startsWith("remember ")) {
-        return fauxAssistantMessage(
-            [fauxToolCall("memory", { action: "add", text: text.slice(9), scope: "project" })],
-            { stopReason: "toolUse" },
-        );
-    }
-
-    if (text.startsWith("relesson ")) {
-        const [, id = "", ...rest] = text.split(" ");
-
-        return fauxAssistantMessage(
-            [fauxToolCall("memory", { action: "update", id, text: rest.join(" ") })],
-            { stopReason: "toolUse" },
-        );
-    }
-
-    if (text === "ask me") {
-        const options = [
-            { label: "Postgres", description: "One server" },
-            { label: "SQLite", description: "A file" },
-        ];
-        const questions = [{ header: "Database", question: "Which database?", options }];
-
-        return fauxAssistantMessage([fauxToolCall("ask", { questions })], {
-            stopReason: "toolUse",
-        });
-    }
-
-    return text === "risky please"
-        ? fauxAssistantMessage([fauxToolCall("bash", { command: "true" })], {
-              stopReason: "toolUse",
-          })
-        : fauxAssistantMessage([fauxText(`echo: ${text}`)]);
-};
 
 let app: App;
 let server: Server;
@@ -89,11 +48,12 @@ type Where = {
     path: string;
     layers: number;
     sheet: string | null;
+    section: string | null;
     files: boolean;
     file: string | null;
 };
 
-/** Where the app is: its address, how many layers its history entry stands for, and what is open. */
+/** Where the app is: its address, how many layers its history entry stands for, and what is open (a menu's section too). */
 const where = () =>
     inPage<Where>(`
         const { store } = await import("/store.js");
@@ -102,6 +62,7 @@ const where = () =>
             path: location.pathname,
             layers: history.state?.pocket?.layers ?? 0,
             sheet: store.state.sheet?.type ?? null,
+            section: store.state.sheet?.section ?? null,
             files: document.querySelector(".files-tile:not(.leaving)") !== null,
             file: document.querySelector(".ft-view:not(.leaving) .ft-view-name")?.textContent ?? null,
         });
@@ -157,9 +118,6 @@ async function fresh(): Promise<void> {
             }
         }
     `);
-    // A layer still open (a sheet) closes by going back in history, which the page starts a moment after the viewport
-    // changed. A traversal that the old page queues while this goes to "/" lands after it, on the session before it:
-    // the page is then in that session, and shows no list. Wait for the layers to close and history to follow.
     await page.evaluate(`(await import("/store.js")).closeSheet()`);
     await until(async () => (await where()).layers === 0, "the layers closed", 10_000);
     await page.navigate(`${base}/`);
@@ -183,8 +141,19 @@ before(async () => {
     }
 
     writeFileSync(join(work, "README.md"), "# Hello\n\nA file to read.\n");
-    writeFileSync(join(work, "web.env"), "PORT=3000\nHOST=127.0.0.1\n");
-    app = await openApp(scriptedModel(route));
+    app = await openApp(
+        scriptedModel((context) => {
+            const text = lastText(context as never).text;
+
+            return fauxAssistantMessage([
+                fauxText(
+                    text === "stream-500"
+                        ? `StreamBegin. ${"Inspect the batch of records. ".repeat(3200)}`
+                        : `echo: ${text}`,
+                ),
+            ]);
+        }),
+    );
     server = createServer(
         createHandler({ app, listen: { host: "127.0.0.1", port: 0 }, restart: () => {} }),
     );
@@ -217,40 +186,6 @@ after(async () => {
     cleanUp();
 });
 
-/** How far the transcript is from its bottom, in pixels. */
-const gap = () =>
-    inPage<number>(`
-        const scroller = document.querySelector(".pane > .scroller");
-
-        return JSON.stringify(Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight));
-    `);
-
-/** Open the first session, with `count` rows of messages and answers, as the server would send them. */
-async function openWithRows(count: number): Promise<void> {
-    await fresh();
-    await goTo(first);
-    await until(
-        () =>
-            inPage<boolean>(
-                `return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${Number(first)})`,
-            ),
-        "the session's view",
-    );
-    await page.evaluate(`
-        const { store } = await import("/store.js");
-        const entries = Array.from({ length: ${count} }, (_, n) => ({ id: 920000 + n, kind: "assistant",
-            stopReason: "stop", at: Date.now(),
-            blocks: [{ type: "text", text: "Answer " + n + "\\n\\n" + "Words. ".repeat(40) }] }));
-
-        store.set((state) => ({
-            transcriptFrom: null,
-            view: { ...state.view, entries: new Map(entries.map((entry) => [entry.id, entry])),
-                order: entries.map((entry) => entry.id), live: { busy: false } },
-        }));
-        "shown";
-    `);
-}
-
 test("the served SVG icon decodes as an image", real, async () => {
     const [width, height] = await inPage<[number, number]>(`
         const image = new Image();
@@ -263,6 +198,107 @@ test("the served SVG icon decodes as an image", real, async () => {
 
     assert.ok(width > 0 && height > 0, "the icon has image dimensions");
 });
+
+test("Home keeps New in place while sessions arrive", real, async () => {
+    await fresh();
+    await page.setViewport(VIEWPORTS.desktop);
+    assert.ok(await page.waitFor({ selector: ".splash-recent" }));
+    const positions = await inPage<number[][]>(`
+        const { store } = await import("/store.js");
+        const { sessions } = store.state;
+        const at = async (rows, loaded) => {
+            store.set({ sessions: rows, sessionsLoaded: loaded });
+            await new Promise(requestAnimationFrame);
+            const bar = document.querySelector(".splash-actions");
+            return [bar.offsetLeft, bar.offsetTop];
+        };
+        return JSON.stringify([await at([], false), await at([], true), await at(sessions, true)]);
+    `);
+
+    assert.deepEqual(positions[0], positions[1]);
+    assert.deepEqual(positions[1], positions[2]);
+});
+
+test("a sheet enters once per opening, not on a new level or Back", real, async () => {
+    // Read the CSS names even if a slow browser has already finished the animations.
+    const entrance = () =>
+        inPage<string[]>(`
+            const sheet = document.querySelector('.sheet-host .sheet');
+            const scrim = sheet.closest('.overlay');
+
+            return JSON.stringify([getComputedStyle(scrim).animationName, getComputedStyle(sheet).animationName]);
+        `);
+
+    await fresh();
+    await tap(row(first));
+    await reach({ path: `/s/${first}` }, "the session");
+    await tap('.topbar [aria-label="Menu"]');
+    await reach({ sheet: "menu", layers: 1 }, "the menu");
+    const initial = await entrance();
+
+    assert.ok(initial.every((name) => name !== "none"));
+    await clickNavigation(page, { row: "Appearance" });
+    await reach({ sheet: "appearance", layers: 2 }, "Appearance over the menu");
+    assert.deepEqual(await entrance(), ["none", "none"]);
+    await back();
+    await reach({ sheet: "menu", layers: 1 }, "back to the menu");
+    assert.deepEqual(await entrance(), ["none", "none"]);
+    assert.equal(
+        await page.evaluate("return document.activeElement.textContent.trim()"),
+        "Appearance",
+    );
+
+    await page.evaluate(`
+        const { closeSheet, openSheet } = await import('/store.js');
+
+        closeSheet();
+        openSheet({ type: 'menu' });
+    `);
+    assert.deepEqual(await entrance(), initial);
+    await back();
+    await reach({ sheet: null, layers: 0, path: `/s/${first}` }, "back to the conversation");
+});
+
+test(
+    "Pocket Models fits a phone and pairs the cards under Assistant on desktop",
+    real,
+    async () => {
+        await fresh();
+        await page.setViewport({ ...VIEWPORTS.mobile, width: 320 });
+        await page.evaluate(`(await import("/store.js")).openSheet({ type: "models" })`);
+        assert.ok(await page.waitFor({ selector: ".models-go" }));
+
+        const layout = () =>
+            inPage<{ rows: number[]; fits: boolean; full: boolean }>(`
+                await document.fonts.ready;
+                const body = document.querySelector(".models-sheet .sheet-body");
+                const hero = body.querySelector(".models-hero");
+                const cards = [...body.querySelectorAll(".models-card")];
+                const fields = [body, ...body.querySelectorAll("dd")];
+
+                return JSON.stringify({
+                    rows: cards.map(card => card.offsetTop),
+                    fits: fields.every(el => el.scrollWidth <= el.clientWidth),
+                    full: hero.offsetWidth === body.querySelector(".models-cards").offsetWidth,
+                });
+            `);
+        const phone = await layout();
+
+        assert.ok(phone.fits && phone.full);
+        assert.equal(new Set(phone.rows).size, 4);
+        await page.setViewport(VIEWPORTS.desktop);
+        const desktop = await layout();
+
+        assert.ok(desktop.fits && desktop.full);
+        const [hush, voice, pulse, guard] = desktop.rows;
+
+        assert.equal(hush, voice);
+        assert.equal(pulse, guard);
+        assert.ok(hush! < pulse!);
+        await page.evaluate(`(await import("/store.js")).closeSheet()`);
+        await page.setViewport(VIEWPORTS.mobile);
+    },
+);
 
 test("back closes the open file, then the Files tile, then leaves the session", real, async () => {
     await fresh();
@@ -281,372 +317,678 @@ test("back closes the open file, then the Files tile, then leaves the session", 
     await reach({ path: "/" }, "back to the list");
 });
 
-test(
-    "Places navigation: desktop menu docks beside the session and keeps its draft",
-    real,
-    async () => {
-        await fresh();
-        await page.setViewport({ ...VIEWPORTS.desktop, width: 1920, height: 1080 });
-        await goTo(first);
-        const box = ".pane .composer textarea";
-        const menu = '.topbar [aria-label="Menu"]';
+test("Escape from a short file search returns to the same part of the tree", real, async () => {
+    const dir = mkdtempSync(join(work, "survey-"));
 
-        assert.ok(await page.waitFor({ selector: box }));
-        await page.type({ selector: box }, "Navigation draft");
-        await page.click({ selector: menu });
-        await reach({ sheet: "menu" }, "the session menu");
-        const layout = await inPage<{ nav: string[]; quick: string[]; adjacent: boolean }>(`
-        const tile = document.querySelector('.place[data-place="files"]');
-        const panel = tile.closest('.sheet, [role="region"]');
-        const area = panel.getBoundingClientRect();
-        const pane = document.querySelector('.pane').getBoundingClientRect();
-        const list = document.querySelector('.sidebar').getBoundingClientRect();
-        return JSON.stringify({
-            nav: [...document.querySelectorAll('.desktop-rail [data-nav]')].map(el => el.dataset.nav),
-            quick: [...panel.querySelectorAll('.place')].map(el => el.dataset.place),
-            adjacent: list.width > 0 && pane.left >= list.right - 2 &&
-                area.left >= pane.right - 2 && Math.abs(area.right - innerWidth) <= 24,
-        });
+    for (let i = 0; i < 48; i++) {
+        writeFileSync(join(dir, `station-${i}.ts`), "");
+    }
+
+    const id = await newSession(app, dir);
+    const last = '.ft-row[data-path$="/station-47.ts"]';
+    const offset = `return document.querySelector(".ft-tree").scrollTop`;
+
+    await fresh();
+    await tap(row(id));
+    await reach({ path: `/s/${id}` }, "the survey");
+    await openFiles();
+    assert.ok(await page.waitFor({ selector: last }));
+    await page.evaluate('document.querySelector(".ft-tree").scrollTop = 420');
+    assert.equal(await page.evaluate(offset), "420");
+    await page.type({ selector: ".ft-filter" }, "station-23");
+    assert.ok(await page.waitFor({ selector: ".ft-row.match" }));
+    assert.equal(await page.evaluate(offset), "0");
+    await page.press("Escape");
+    assert.ok(await page.waitFor({ selector: last }));
+    assert.equal(await page.evaluate(offset), "420");
+    await back();
+    await reach({ files: false, layers: 0 }, "back to the survey");
+});
+
+test("clearing a Changes filter restores the file and its reading offset", real, async () => {
+    const cwd = mkdtempSync(join(work, "review-"));
+
+    execFileSync("git", ["init", "-q"], { cwd });
+
+    for (const name of ["first", "second", "third"]) {
+        writeFileSync(join(cwd, `${name}.txt`), "Station notes\n".repeat(42));
+    }
+
+    const id = await newSession(app, cwd);
+    const second = '.dr-file[data-path="second.txt"]';
+    const read = `
+        const file = document.querySelector('${second}');
+        const box = file.closest('.files-body');
+    `;
+    const offset = `return Math.round(file.getBoundingClientRect().top - box.getBoundingClientRect().top)`;
+
+    await fresh();
+    await tap(row(id));
+    await reach({ path: `/s/${id}` }, "the review session");
+    await page.evaluate(`(await import("/files-panel.js")).setFilesOpen(true, "changes")`);
+    assert.ok(await page.waitFor({ selector: `${second} .dv-row` }));
+    const before = await page.evaluate(`
+        ${read}
+        file.scrollIntoView({ block: 'start', behavior: 'instant' });
+        box.scrollBy(0, 140);
+        await new Promise(requestAnimationFrame);
+        ${offset}
     `);
 
-        assert.deepEqual(layout.nav, ["sessions", "activity", "tools", "account"]);
-        assert.deepEqual(layout.quick, ["files", "changes", "find"]);
-        assert.ok(layout.adjacent, "the drawer does not cover the list or conversation");
-        assert.ok(await page.waitFor({ selector: '.nav-menu[role="region"]' }));
-        await page.setViewport({ ...VIEWPORTS.desktop, width: 1024 });
-        assert.ok(await page.waitFor({ selector: '.nav-menu[role="dialog"][aria-modal="true"]' }));
-        await page.setViewport({ ...VIEWPORTS.desktop, width: 1920, height: 1080 });
-        assert.ok(await page.waitFor({ selector: '.nav-menu[role="region"]' }));
-        await clickNavigation(page, { selector: ".nav-menu .menu-all" });
-        assert.ok(await page.waitFor({ selector: '.place[data-place="artifacts"]' }));
-        await page.press("Escape");
-        await reach({ sheet: "menu" }, "one step back to the session menu");
-        await until(
-            () =>
-                inPage<boolean>(
-                    `return JSON.stringify(document.activeElement.innerText.trim() === 'All places')`,
-                ),
-            "focus returns to All places",
-        );
-        await page.press("Escape");
-        await reach({ sheet: null }, "the conversation");
-        await until(
-            () =>
-                inPage<boolean>(`return JSON.stringify(document.activeElement.matches('${menu}'))`),
-            "focus returns to Menu",
-        );
-        assert.equal(
-            await inPage(`return JSON.stringify(document.querySelector('${box}').value)`),
-            "Navigation draft",
-        );
-        await page.type({ selector: box }, "");
-    },
-);
+    assert.ok(Number(before) < 0, `start ${before}`);
+    await page.type({ selector: ".dr-filter" }, "absent");
+    assert.ok(await page.waitFor({ selector: ".dr [role=status]" }));
+    await page.press("Escape");
+    assert.ok(await page.waitFor({ selector: second }));
+    assert.equal(await page.evaluate(read + offset), before);
+    await back();
+    await reach({ files: false, layers: 0 }, "back to the session");
+});
 
-/** Reload this tab in safe mode, which loads no theme, so the app's own stylesheets show as they are. */
-async function withoutTheme(t: { after: (hook: () => Promise<void>) => void }): Promise<void> {
-    t.after(async () => {
-        await page.evaluate(`sessionStorage.removeItem("pocket.noext")`);
-    });
-    await page.evaluate(`sessionStorage.setItem("pocket.noext", "1")`);
-    await page.navigate(`${base}/`);
-    await until(
-        async () =>
-            (await inPage<boolean>(
-                `return JSON.stringify(document.querySelector("#pocket-theme") === null && document.querySelector(${JSON.stringify(row(first))}) !== null)`,
-            )) === true,
-        "the session list without a theme",
-        20_000,
+test("Changes keeps the reading line on wrap, split and rotation", real, async () => {
+    const cwd = mkdtempSync(join(work, "reflow-"));
+    const text = "Follow the path from the dry dock to the old ferry landing. ".repeat(3);
+
+    execFileSync("git", ["init", "-q"], { cwd });
+    writeFileSync(
+        join(cwd, "harbor.md"),
+        Array.from({ length: 100 }, (_, i) => `${i}. ${text}\n`).join(""),
     );
-}
+
+    const id = await newSession(app, cwd);
+    const read = `
+        const file = document.querySelector('.dr-file');
+        const box = file.closest('.files-body');
+        const line = file.querySelector('.dv-go[data-n="60"]');
+        const offset = () => Math.round(line.closest('tr').getBoundingClientRect().top -
+            box.getBoundingClientRect().top - file.querySelector('.dv-head').offsetHeight);
+        const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    `;
+
+    const check = async () => {
+        const top = Number(await page.evaluate(`${read} await settle(); return offset()`));
+
+        assert.ok(Math.abs(top - 3) <= 2, `line 60 at ${top}`);
+    };
+
+    await fresh();
+    await goTo(id);
+    await reach({ path: `/s/${id}` }, "the review session");
+    await page.evaluate(`(await import("/files-panel.js")).setFilesOpen(true, "changes")`);
+    assert.ok(await page.waitFor({ selector: '.dr .dv-go[data-n="60"]' }));
+    await page.evaluate(`${read}
+        await document.fonts.ready;
+        await settle();
+        box.scrollTop += offset() - 3;
+        line.focus({ preventScroll: true });
+        await settle();
+    `);
+    await page.press("w");
+    await check();
+    await page.press("w");
+    await page.press("s");
+    assert.ok(await page.waitFor({ selector: ".dr .dv-table.split" }));
+    assert.equal(await page.evaluate("return document.activeElement.dataset.n"), "60");
+    await check();
+    await page.press("s");
+    await page.press("s");
+    await page.setViewport({ ...VIEWPORTS.mobile, width: 844, height: 390 });
+    await check();
+    await page.type({ selector: ".dr-filter" }, "absent");
+    assert.ok(await page.waitFor({ selector: ".dr [role=status]" }));
+    await page.setViewport(VIEWPORTS.mobile);
+    await page.press("Escape");
+    assert.ok(await page.waitFor({ selector: '.dr .dv-go[data-n="60"]' }));
+    await check();
+    await back();
+    await reach({ files: false, layers: 0 }, "back to the session");
+});
 
 test(
-    "Places navigation: with no theme, rail and menu use the app's row scale at every density",
+    "500-file Changes paints diffs while streaming and restores deep filter offsets",
     real,
-    async (t) => {
+    async () => {
+        const cwd = mkdtempSync(join(work, "stream500-"));
+        const note = (tag: string) => `${tag}\n`.repeat(40);
+        const git = (...args: string[]) => execFileSync("git", args, { cwd });
+
+        git("init", "-q");
+        writeFileSync(join(cwd, "a-note.txt"), note("SEED_LINE"));
+        git("add", "a-note.txt");
+        git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "init");
+        writeFileSync(join(cwd, "a-note.txt"), note("LIVE_DIFF_V1"));
+
+        for (let i = 0; i < 500; i++) {
+            writeFileSync(join(cwd, `filler${String(i).padStart(3, "0")}.txt`), `Filler ${i}\n`);
+        }
+
+        const id = await newSession(app, cwd);
+
+        const bounded = <T>(label: string, script: string) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+
+            return Promise.race([
+                inPage<T>(script),
+                new Promise<never>((_, rej) => {
+                    timer = setTimeout(() => rej(new Error(`stalled: ${label}`)), 4000);
+                }),
+            ]).finally(() => clearTimeout(timer));
+        };
+
+        const readState = (label: string) =>
+            bounded<{ diff: string; busy: boolean; text: string }>(
+                label,
+                `
+                const { store } = await import("/store.js");
+                return JSON.stringify({
+                    diff: document.querySelector('.dr-file[data-path="a-note.txt"] .dv-row.add')?.textContent ?? "",
+                    busy: store.state.view.live?.busy === true,
+                    text: document.querySelector(".transcript")?.innerText ?? "",
+                });
+            `,
+            );
+        const noteTop = (label: string) =>
+            bounded<number>(
+                label,
+                `
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const el = document.querySelector('.dr-file[data-path="a-note.txt"]');
+                return JSON.stringify(Math.round(el.getBoundingClientRect().top - el.closest(".files-body").getBoundingClientRect().top));
+            `,
+            );
+
         await fresh();
-        await withoutTheme(t);
-        await page.setViewport({ ...VIEWPORTS.desktop, width: 1920, height: 1080 });
-        await goTo(first);
-        await reach({ path: `/s/${first}` }, "the session");
-        assert.ok(await page.waitFor({ selector: ".pane .composer textarea" }));
-        await page.click({ selector: '.topbar [aria-label="Menu"]' });
-        await reach({ sheet: "menu" }, "the menu");
+        await goTo(id);
+        await reach({ path: `/s/${id}` }, "the 500-file session");
+        assert.ok(await page.waitFor({ selector: ".changes-button" }));
+
+        let closed = false;
 
         try {
-            for (const [density, height] of [
-                ["comfortable", "44px"],
-                ["compact", "40.4px"],
-                ["tight", "37.4px"],
-            ] as const) {
-                await page.evaluate(`
-                    (await import("/theme.js")).setPrefs({ density: ${JSON.stringify(density)} });
-                `);
-                const measured = await inPage<{ density: string; minimum: string }>(`
-                    const style = getComputedStyle(document.querySelector(".desktop-rail .rail-place"));
-                    return JSON.stringify({
-                        density: document.documentElement.dataset.density,
-                        minimum: style.minHeight,
-                    });
-                `);
-
-                assert.equal(measured.minimum, height, `${density} rail rows`);
-                assert.equal(measured.density, density);
-                const scale = await inPage<{
-                    rail: number;
-                    drawer: number;
-                    brand: number;
-                    row: number;
-                    title: number;
-                    label: number;
-                }>(`
-                    const box = (selector) => document.querySelector(selector).getBoundingClientRect();
-                    const style = (selector) => getComputedStyle(document.querySelector(selector));
-                    return JSON.stringify({
-                        rail: parseFloat(style(".desktop-rail").width),
-                        drawer: parseFloat(style(".nav-menu").width),
-                        brand: parseFloat(style(".rail-brand").width),
-                        row: parseFloat(style(".nav-menu .menu-row").minHeight),
-                        title: parseFloat(style(".nav-menu h2").fontSize),
-                        label: parseFloat(style(".rail-label").fontSize),
-                    });
-                `);
-
-                assert.ok(Math.abs(scale.rail - 64) < 0.1);
-                assert.ok(Math.abs(scale.drawer - 320) < 0.1);
-                assert.ok(Math.abs(scale.brand - 32) < 0.1);
-                assert.equal(scale.row, parseFloat(height));
-                assert.equal(scale.title, 16);
-                assert.equal(scale.label, 11);
-            }
-        } finally {
-            await page.evaluate(
-                `(await import("/theme.js")).setPrefs({ density: "comfortable" });`,
+            await app.commands.submit(id, owner(app), {
+                text: "stream-500",
+                requestId: crypto.randomUUID(),
+            });
+            await until(
+                async () => (await readState("stream")).text.includes("StreamBegin."),
+                "stream",
+                5000,
             );
-        }
+            await tap(".changes-button");
+            let snap = { diff: "", busy: false, text: "" };
 
-        await page.setViewport({ ...VIEWPORTS.mobile, width: 844, height: 390 });
-        const landscape = await inPage<{ visible: number; height: number }>(`
-            const buttons = [...document.querySelectorAll(".mobile-rail .rail-place")]
-                .filter((el) => el.getClientRects().length);
-            return JSON.stringify({
-                visible: buttons.length,
-                height: Math.min(...buttons.map((el) => el.getBoundingClientRect().height)),
-            });
-        `);
-
-        assert.equal(landscape.visible, 4, "all destinations remain available on a short screen");
-        assert.ok(landscape.height >= 44);
-
-        await page.evaluate(`(await import("/theme.js")).setPrefs({ density: "tight" });`);
-        await page.setViewport({ ...VIEWPORTS.tablet, width: 1024, height: 768 });
-        assert.ok(await page.waitFor({ selector: ".desktop-rail .rail-brand" }));
-        assert.ok(await page.waitFor({ selector: ".nav-menu .menu-row" }));
-        const touch = await inPage<{ brand: number; nav: number; row: number; tile: number }>(`
-            const height = (selector) =>
-                parseFloat(getComputedStyle(document.querySelector(selector)).minHeight);
-            return JSON.stringify({
-                brand: parseFloat(getComputedStyle(document.querySelector(".rail-brand")).height),
-                nav: height(".desktop-rail .rail-place"),
-                row: height(".nav-menu .menu-row"),
-                tile: height(".nav-menu .place"),
-            });
-        `);
-
-        assert.equal(touch.brand, 44);
-        assert.equal(touch.nav, 44);
-        assert.equal(touch.row, 44);
-        assert.equal(touch.tile, 44);
-        const targetHeight = (selector: string) =>
-            inPage<number>(
-                `return JSON.stringify(document.querySelector(${JSON.stringify(selector)}).offsetHeight)`,
+            await until(
+                async () => (snap = await readState("live diff")).diff.includes("LIVE_DIFF_V1"),
+                "live diff",
+                5000,
             );
-
-        // Read layout size, not a rectangle scaled by the sheet's entrance animation.
-        for (const width of [390, 1024]) {
-            await page.setViewport({ ...VIEWPORTS.tablet, width, height: 844 });
-
-            for (const density of ["compact", "tight"]) {
-                await page.evaluate(
-                    `(await import('/theme.js')).setPrefs({density:${JSON.stringify(density)}})`,
-                );
-                assert.ok((await targetHeight(".nav-menu .menu-all")) >= 44, "All places");
-                assert.ok(
-                    (await targetHeight(".nav-menu .sheet-head > .icon-button")) >= 44,
-                    "Close",
-                );
-                await page.evaluate("(await import('/store.js')).openSheet({type:'tools'})");
-                assert.ok(await page.waitFor({ selector: ".grouped-menu .tool-place-row .place" }));
-                assert.ok(
-                    (await targetHeight(".grouped-menu .tool-place-row .place")) >= 44,
-                    "Tools",
-                );
-                await page.evaluate("(await import('/store.js')).openSheet({type:'menu'})");
-                assert.ok(await page.waitFor({ selector: ".nav-menu .menu-all" }));
-            }
-        }
-
-        await clickNavigation(page, { row: "App settings" });
-        await reach({ sheet: "menu" }, "App settings");
-        await clickNavigation(page, {
-            selector: ".nav-menu .menu-group .list-item:first-of-type",
-        });
-        await reach({ sheet: "appearance" }, "Appearance");
-        const sheetControls = await inPage<{ back: number; close: number }>(`
-            const size = (selector) => {
-                const style = getComputedStyle(document.querySelector(selector));
-                return Math.min(parseFloat(style.width), parseFloat(style.height));
-            };
-            return JSON.stringify({
-                back: size(".sheet-back"),
-                close: size(".sheet-head > .icon-button"),
-            });
-        `);
-
-        assert.equal(sheetControls.back, 44);
-        assert.equal(sheetControls.close, 44);
-    },
-);
-
-test(
-    "Places navigation: Pocket's own look has a 72 px side rail of 52 px buttons, and 44 px buttons on a phone",
-    real,
-    async () => {
-        await fresh();
-        await until(
-            async () =>
-                (await inPage<boolean>(
-                    `return JSON.stringify(document.getElementById("pocket-theme")?.dataset.urls?.includes("/themes/pocket/") === true)`,
-                )) === true,
-            "Pocket's look is on the page",
-        );
-        await page.evaluate(`(await import("/theme.js")).setPrefs({ density: "comfortable" });`);
-        await page.setViewport({ ...VIEWPORTS.desktop, width: 1920, height: 1080 });
-        await goTo(first);
-        assert.ok(await page.waitFor({ selector: ".desktop-rail .rail-place" }));
-        const side = await inPage<{ rail: number; button: number; brand: number }>(`
-            const style = (selector) => getComputedStyle(document.querySelector(selector));
-            return JSON.stringify({
-                rail: parseFloat(style(".desktop-rail").width),
-                button: parseFloat(style(".desktop-rail .rail-place").minHeight),
-                brand: parseFloat(style(".rail-brand").height),
-            });
-        `);
-
-        assert.equal(side.rail, 72);
-        assert.equal(side.button, 52);
-        assert.ok(side.brand >= 32);
-
-        for (const [width, height] of [
-            [390, 844],
-            [844, 390],
-        ] as const) {
-            await page.setViewport({ ...VIEWPORTS.mobile, width, height });
-            assert.ok(await page.waitFor({ selector: ".mobile-rail .rail-place" }));
-            const phone = await inPage<number[]>(`
-                return JSON.stringify([...document.querySelectorAll(".mobile-rail .rail-place")]
-                    .filter((el) => el.getClientRects().length)
-                    .map((el) => el.getBoundingClientRect().height));
+            assert.equal(snap.busy, true, "diff must paint before stream completes");
+            await until(
+                async () => (await readState("advances")).text.length > snap.text.length,
+                "advances",
+                4000,
+            );
+            await page.evaluate(`
+                const el = document.querySelector('.dr-file[data-path="a-note.txt"]');
+                el.scrollIntoView({ block: "start", behavior: "instant" });
+                el.closest(".files-body").scrollBy(0, 240);
             `);
+            const beforeTop = await noteTop("before filter");
 
-            assert.equal(phone.length, 4, `${width}x${height}: every destination shows`);
+            assert.ok(beforeTop < -180, `deep scroll ${beforeTop}`);
+            await page.type({ selector: ".dr-filter" }, "absent");
+            assert.ok(await page.waitFor({ selector: ".dr [role=status]" }));
+            await page.press("Escape");
+            assert.ok(await page.waitFor({ selector: '.dr-file[data-path="a-note.txt"]' }));
             assert.ok(
-                phone.every((each) => each >= 44),
-                `${width}x${height}: ${JSON.stringify(phone)} are touch targets`,
+                Math.abs((await noteTop("after filter")) - beforeTop) <= 2,
+                "deep filter restore",
             );
-        }
-    },
-);
-
-test(
-    "Places navigation: phone rail opens a modal and Sessions returns to the list",
-    real,
-    async () => {
-        await fresh();
-        await tap(row(first));
-        await reach({ path: `/s/${first}` }, "the conversation");
-        const rail = ".mobile-rail";
-        const buttons = await inPage<{ name: string; x: number; y: number; height: number }[]>(`
-        return JSON.stringify([...document.querySelectorAll('${rail} [data-nav]')]
-            .filter(el => el.getClientRects().length).map(el => {
-                const rect = el.getBoundingClientRect();
-                return { name: el.dataset.nav, x: rect.x, y: rect.y, height: rect.height };
-            }));
-    `);
-
-        assert.deepEqual(
-            buttons.map(({ name }) => name),
-            ["sessions", "activity", "tools", "account"],
-        );
-        assert.ok(
-            buttons.every(
-                (b, i) =>
-                    b.height >= 40 && b.y === buttons[0]!.y && (!i || b.x > buttons[i - 1]!.x),
-            ),
-        );
-
-        assert.ok(
-            buttons[0]!.y + buttons[0]!.height >= VIEWPORTS.mobile.height - 12,
-            "the rail is at the bottom edge",
-        );
-
-        for (const id of ["activity", "tools", "account"]) {
-            const opener = `${rail} [data-nav="${id}"]`;
-
-            await page.click({ selector: opener });
-            await reach({ sheet: id, path: `/s/${first}` }, `the ${id} drawer`);
-            assert.ok(await page.waitFor({ selector: '[role="dialog"][aria-modal="true"]' }));
-            await page.press("Tab");
-            assert.ok(
-                await inPage<boolean>(
-                    `return JSON.stringify(!!document.activeElement.closest('[role="dialog"]'))`,
-                ),
-                "Tab stays in the dialog",
+            writeFileSync(join(cwd, "a-note.txt"), note("LIVE_DIFF_V2"));
+            await tap('.dr-actions [aria-label="Refresh"]');
+            await until(
+                async () => (await readState("refresh")).diff.includes("LIVE_DIFF_V2"),
+                "refresh",
+                5000,
             );
             await back();
-            await reach(
-                { sheet: null, layers: 0, path: `/s/${first}` },
-                "Back closes only the drawer",
-            );
-        }
+            await reach({ files: false, layers: 0 }, "back from 500-file Changes");
+            closed = true;
+        } finally {
+            await app.commands.abort(id, owner(app)).catch(() => undefined);
 
-        await page.click({ selector: `${rail} [data-nav="sessions"]` });
-        await reach({ path: "/" }, "the session list");
-        assert.ok(await page.waitFor({ selector: row(first) }));
+            if (!closed) {
+                await page
+                    .evaluate(`(await import("/files-panel.js")).setFilesOpen(false)`)
+                    .catch(() => undefined);
+            }
+        }
     },
 );
 
-for (const size of ["desktop", "mobile"] as const) {
-    test(
-        `Places navigation: Escape from Appearance restores App settings on ${size}`,
-        real,
-        async () => {
-            await fresh();
-            await page.setViewport(VIEWPORTS[size]);
-            await page.evaluate(`(await import('/store.js')).openSheet({ type: 'appearance' })`);
-            await reach({ sheet: "appearance", layers: 1 }, "standalone Appearance");
-            await page.press("Escape");
-            await reach({ sheet: null, layers: 0 }, "Escape closes standalone Appearance");
+test(
+    "Changes updates the wide tree when a viewed file changes or matches again",
+    real,
+    async (t) => {
+        const cwd = mkdtempSync(join(work, "viewed-tree-"));
 
-            await clickNavigation(page, { selector: '[data-nav="account"]' });
-            await clickNavigation(page, { label: "App settings" });
-            assert.ok(await page.waitFor({ selector: '.nav-menu[aria-label="App settings"]' }));
-            await clickNavigation(page, {
-                selector: ".nav-menu .menu-group .list-item:first-of-type",
-            });
-            await reach({ sheet: "appearance", layers: 3 }, "Appearance from Account");
-            await page.press("Escape");
-            await reach({ sheet: "menu", layers: 2 }, "Back to App settings");
-            await until(
-                () =>
-                    inPage<boolean>(`const button = document.activeElement;
-            return JSON.stringify(!!button.closest('.nav-menu[aria-label="App settings"]') &&
-                button.matches('button') && button.firstElementChild?.textContent === 'Appearance');`),
-                "the Appearance row regains focus",
-            );
-        },
-    );
+        const write = (name: string, edition: number) => {
+            const path = join(cwd, name);
+
+            writeFileSync(path, `edition ${edition} of note\n`);
+            utimesSync(path, 1_700_000_000, 1_700_000_000);
+        };
+
+        execFileSync("git", ["init", "-q"], { cwd });
+        write("apple.txt", 1);
+        write("berry.txt", 1);
+
+        const id = await newSession(app, cwd);
+
+        type FileState = {
+            seen: boolean;
+            tail: string;
+            checked: boolean;
+            stale: boolean;
+            folded: boolean;
+            text: string;
+        };
+
+        const flags = ({ seen, tail, checked, stale, folded }: FileState) => ({
+            seen,
+            tail,
+            checked,
+            stale,
+            folded,
+        });
+        const snapshot = () =>
+            inPage<{ summary: string; apple: FileState; berry: FileState }>(`
+                const read = (name) => {
+                    const card = document.querySelector(\`.dr-file[data-path="\${name}"]\`);
+                    const row = document.querySelector(\`.dr.wide .dr-row[title="\${name}"]\`);
+
+                    return {
+                        seen: row?.classList.contains("seen") ?? false,
+                        tail: row?.querySelector(".dr-tail")?.textContent ?? "",
+                        checked: card?.querySelector(".dv-viewed input")?.checked ?? false,
+                        stale: card?.querySelector(".dv-chip.warn") !== null,
+                        folded: card?.querySelector(".dv.folded") !== null,
+                        text: card?.querySelector(".dv-table")?.textContent ?? "",
+                    };
+                };
+
+                return JSON.stringify({
+                    summary: document.querySelector(".dr-viewed")?.textContent ?? "",
+                    apple: read("apple.txt"),
+                    berry: read("berry.txt"),
+                });
+            `);
+
+        await fresh();
+        await page.setViewport(VIEWPORTS.tablet);
+        await goTo(id);
+        await reach({ path: `/s/${id}` }, "the viewed-tree session");
+        let closed = false;
+
+        t.after(async () => {
+            if (!closed) {
+                await page
+                    .evaluate(`(await import("/files-panel.js")).setFilesOpen(false)`)
+                    .catch(() => undefined);
+            }
+        });
+        await page.evaluate(`(await import("/files-panel.js")).setFilesOpen(true, "changes")`);
+        assert.ok(await page.waitFor({ selector: '.dr.wide .dr-row[title="apple.txt"]' }));
+        assert.ok(await page.waitFor({ selector: '.dr-file[data-path="berry.txt"] .dv-row' }));
+
+        await tap('.dr-file[data-path="apple.txt"] .dv-viewed');
+        await tap('.dr-file[data-path="berry.txt"] .dv-viewed');
+        await until(
+            async () => (await snapshot()).summary === "2 of 2 viewed",
+            "both files marked viewed",
+        );
+
+        let state = await snapshot();
+
+        assert.equal(state.apple.seen, true);
+        assert.equal(state.berry.seen, true);
+
+        // Replace apple.txt with equal-size text and the same mtime, then Refresh (no new entry).
+        write("apple.txt", 2);
+        await tap('.dr-actions [aria-label="Refresh"]');
+        await until(
+            async () => (await snapshot()).apple.text.includes("edition 2"),
+            "apple.txt reloaded with edition 2",
+        );
+        state = await snapshot();
+        assert.equal(state.summary, "1 of 2 viewed");
+        assert.deepEqual(
+            flags(state.apple),
+            { seen: false, tail: "+1", checked: false, stale: true, folded: false },
+            "changed file clears its tree checkmark and reopens as changed",
+        );
+        assert.equal(state.berry.seen, true);
+
+        write("apple.txt", 1);
+        write("berry.txt", 2);
+        await tap('.dr-actions [aria-label="Refresh"]');
+        await until(async () => {
+            const next = await snapshot();
+
+            return next.berry.text.includes("edition 2") && next.apple.folded;
+        }, "swapped editions reloaded");
+        state = await snapshot();
+        assert.equal(state.summary, "1 of 2 viewed", "totals stay equal across the swap");
+        assert.deepEqual(
+            flags(state.apple),
+            { seen: true, tail: "", checked: true, stale: false, folded: true },
+            "reverted file regains its tree checkmark from the preserved mark",
+        );
+        assert.deepEqual(
+            flags(state.berry),
+            { seen: false, tail: "+1", checked: false, stale: true, folded: false },
+            "newly stale file clears its tree checkmark even when totals stay equal",
+        );
+
+        writeFileSync(join(cwd, "apple.txt"), "edition 1 of note\nsecond line\n");
+        await say(app, id, "automatic update");
+        await until(
+            async () => (await snapshot()).apple.text.includes("second line"),
+            "apple.txt reloaded automatically",
+        );
+        state = await snapshot();
+        assert.equal(state.summary, "0 of 2 viewed");
+        assert.deepEqual(
+            flags(state.apple),
+            { seen: false, tail: "+2", checked: false, stale: true, folded: false },
+            "automatic update clears the tree checkmark and shows the updated line count",
+        );
+        await back();
+        await reach({ files: false, layers: 0 }, "back from viewed-tree Changes");
+        closed = true;
+    },
+);
+
+function focusedField() {
+    return inPage(`
+        const box = document.activeElement;
+
+        return JSON.stringify([box.value, box.selectionStart, box.selectionEnd]);
+    `);
 }
+
+function waitPanePopin() {
+    return page.evaluate(`
+        await new Promise(requestAnimationFrame);
+        const pane = document.querySelector(".pane");
+        const popins = (pane?.getAnimations() ?? []).filter((each) => each.animationName === "popin");
+
+        await Promise.allSettled(popins.map((each) => each.finished));
+    `);
+}
+
+test("Alt+E sends typing to Go to file and returns to the selected draft", real, async () => {
+    const id = await newSession(app);
+    const draft = "Compare these steps";
+
+    await fresh();
+    await tap(row(id));
+    await reach({ path: `/s/${id}` }, "the session");
+    await page.setViewport(VIEWPORTS.desktop);
+    assert.ok(await page.waitFor({ selector: ".composer textarea" }));
+    await waitPanePopin();
+    await page.type({ selector: ".composer textarea" }, draft);
+    await page.evaluate(`document.activeElement.setSelectionRange(8, 13)`);
+    await page.press("Alt+E");
+    await reach({ files: true, layers: 0 }, "the Files dock");
+    await page.type(undefined, "read", { append: true });
+    assert.equal(await page.evaluate(`return document.activeElement.value`), "read");
+    assert.ok(await page.waitFor({ selector: '.ft-row.match[title="README.md"]' }));
+    await page.press("Alt+E");
+    await reach({ files: false }, "back to the draft");
+    assert.deepEqual(await focusedField(), [draft, 8, 13]);
+});
+
+test(
+    "resizing Files keeps typing in its filter until Alt+E returns to the draft",
+    real,
+    async () => {
+        const id = await newSession(app);
+        const resize = (width: number) => page.setViewport({ ...VIEWPORTS.desktop, width });
+
+        await fresh();
+        await tap(row(id));
+        await resize(1099);
+        assert.ok(await page.waitFor({ selector: ".composer textarea" }));
+        await waitPanePopin();
+        await page.type({ selector: ".composer textarea" }, "Keep this draft");
+        await page.evaluate(`document.activeElement.setSelectionRange(5, 9)`);
+        await page.press("Alt+E");
+        await reach({ files: true, layers: 1 }, "Files over the draft");
+        await page.type(undefined, "fe", { append: true });
+        await page.press("ArrowLeft");
+        await resize(1100);
+        await reach({ files: true, layers: 0 }, "Files beside the draft");
+        await page.type(undefined, "i", { append: true });
+        assert.deepEqual(await focusedField(), ["fie", 2, 2]);
+        await resize(1099);
+        await reach({ files: true, layers: 1 }, "Files over the draft again");
+        await page.type(undefined, "l", { append: true });
+        assert.deepEqual(await focusedField(), ["file", 3, 3]);
+        await page.press("Alt+E");
+        await reach({ files: false, layers: 0 }, "the selected draft");
+        assert.deepEqual(await focusedField(), ["Keep this draft", 5, 9]);
+    },
+);
+
+test("a docked menu does not become a closing modal when Files replaces it", real, async () => {
+    await fresh();
+    await tap(row(first));
+    await reach({ path: `/s/${first}` }, "the session");
+    await page.setViewport({ ...VIEWPORTS.desktop, width: 1199 });
+    await tap('.topbar [aria-label="Menu"]');
+    const menu = '.sheet-host[data-navigation="beside"] .sheet[role="region"]';
+
+    assert.ok(
+        await page.waitFor({
+            selector: '.sheet-host[data-navigation="over"] .sheet[role="dialog"]',
+        }),
+    );
+    await page.setViewport({ ...VIEWPORTS.desktop, width: 1200 });
+    assert.ok(await page.waitFor({ selector: menu }));
+    const replaced = await inPage(`
+        document.querySelector('.sheet-host [data-place="files"]').click();
+        await new Promise(requestAnimationFrame);
+
+        return JSON.stringify(!!document.querySelector('.files-tile') && !document.querySelector('.sheet-host'));
+    `);
+
+    assert.equal(replaced, true);
+    await page.evaluate(`(await import("/files-panel.js")).setFilesOpen(false)`);
+});
+
+test("a swipe reversed at lift leaves Files open", real, async () => {
+    await fresh();
+    await tap(row(first));
+    await reach({ path: `/s/${first}` }, "the session");
+    await openFiles();
+    await reach({ files: true, layers: 1 }, "the Files tile");
+    const state = await inPage(`
+        const target = document.querySelector(".files-tile");
+        const fire = (type, clientX) => {
+            const finger = new Touch({ target, identifier: 1, clientX, clientY: 310 });
+
+            target.dispatchEvent(new TouchEvent(type, {
+                bubbles: true,
+                changedTouches: [finger],
+                touches: type === "touchend" ? [] : [finger],
+            }));
+        };
+
+        fire("touchstart", 70);
+        fire("touchmove", 190);
+        const moved = target.style.translate !== "";
+
+        // The browser can send the last position only with touchend.
+        fire("touchend", 83);
+        await new Promise(requestAnimationFrame);
+
+        return JSON.stringify([moved, target.style.translate, target.isConnected && !target.inert]);
+    `);
+
+    assert.deepEqual(state, [true, "", true]);
+    await back();
+    await reach({ files: false, layers: 0 }, "the conversation");
+});
+
+test("the Files dock releases its space and reverses in place", real, async () => {
+    await fresh();
+    await tap(row(first));
+    await reach({ path: `/s/${first}` }, "the session");
+    await page.setViewport({ ...VIEWPORTS.desktop, width: 1100, height: 560 });
+    assert.ok(await page.waitFor({ selector: ".composer textarea" }));
+    const checks = await inPage(`
+        const { setFilesOpen } = await import("/files-panel.js");
+        const { setPrefs, prefs } = await import("/theme.js");
+        const { motion } = prefs();
+        const frame = () => new Promise(requestAnimationFrame);
+        const pane = document.querySelector(".pane");
+        const wide = pane.offsetWidth;
+
+        try {
+            setPrefs({ motion: "full" });
+            setFilesOpen(true, "files");
+            await frame();
+            await frame();
+            const dock = document.querySelector(".files-tile");
+            const tree = dock.querySelector(".ft-pane");
+            const width = dock.offsetWidth;
+            const fits = pane.offsetWidth >= 320 && dock.offsetLeft + width <= innerWidth;
+
+            setFilesOpen(false);
+            await frame();
+            const floats = dock.isConnected && dock.inert && dock.offsetWidth === width;
+            const released = pane.offsetWidth === wide;
+
+            setFilesOpen(true);
+            await frame();
+            const reversed = tree.isConnected && !dock.inert && pane.offsetWidth < wide;
+
+            setPrefs({ motion: "reduced" });
+            setFilesOpen(false);
+            await frame();
+
+            return JSON.stringify({ fits, floats, released, reversed, gone: !dock.isConnected });
+        } finally {
+            setFilesOpen(false);
+            setPrefs({ motion });
+        }
+    `);
+
+    assert.deepEqual(checks, {
+        fits: true,
+        floats: true,
+        released: true,
+        reversed: true,
+        gone: true,
+    });
+});
+
+test("Files keeps the reading line in a paragraph taller than the screen", real, async () => {
+    const id = await newSession(app);
+
+    await say(app, id, "Describe the coast.");
+    await fresh();
+    await page.setViewport({ ...VIEWPORTS.desktop, width: 1460, height: 760 });
+    await goTo(id);
+    assert.ok(await page.waitFor({ selector: ".reply .md p" }));
+    const positions = await inPage<number[]>(`
+        const { setFilesOpen } = await import("/files-panel.js");
+        const frame = () => new Promise(requestAnimationFrame);
+        const pane = document.querySelector(".scroller");
+        const paragraph = pane.querySelector(".reply .md p");
+        const text = "A headland of pale sandstone separates the beaches. ".repeat(120);
+        paragraph.textContent = text + text;
+        const word = document.createRange();
+        word.setStart(paragraph.firstChild, text.length);
+        word.collapse(true);
+        const line = () => Math.round(word.getBoundingClientRect().top - pane.getBoundingClientRect().top);
+        await document.fonts.ready;
+        await frame();
+        await frame();
+        pane.scrollTop += line() - 4;
+        await frame();
+        await frame();
+        const before = line();
+        setFilesOpen(true, "files");
+        await frame();
+        await frame();
+        const during = line();
+        setFilesOpen(false);
+        await frame();
+        await frame();
+        return JSON.stringify([before, during, line()]);
+    `);
+
+    assert.ok(
+        positions.every((y) => Math.abs(y - 4) <= 25),
+        positions.join(", "),
+    );
+});
+
+test("Mention returns from the file and tree to the visible draft", real, async () => {
+    const id = await newSession(app);
+
+    await fresh();
+    await tap(row(id));
+    await reach({ path: `/s/${id}` }, "the session");
+    assert.ok(await page.waitFor({ selector: ".composer textarea" }));
+    await page.type({ selector: ".composer textarea" }, "Read the opening of ");
+    await openFiles();
+    await tap('.ft-row[data-path$="/README.md"]');
+    await reach({ file: "README.md", layers: 2 }, "the file over the tree");
+    await tap('.file-tools [title="Mention it in the message box"]');
+    await reach({ path: `/s/${id}`, files: false, layers: 0 }, "back to the conversation");
+    await until(
+        () =>
+            inPage<boolean>(`
+                const box = document.querySelector(".composer textarea");
+                const r = box.getBoundingClientRect();
+
+                return JSON.stringify(document.activeElement === box &&
+                    document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === box &&
+                    box.value === "Read the opening of @README.md " &&
+                    box.selectionStart === box.value.length && box.selectionEnd === box.value.length);
+            `),
+        "one mention in the visible message box, with the caret after it",
+    );
+    await back();
+    await reach({ path: "/" }, "back to the list");
+});
+
+test("Assistant opens with the focused setup action in view on a short phone", real, async () => {
+    await fresh();
+
+    try {
+        await page.setViewport({ ...VIEWPORTS.mobile, width: 568, height: 320 });
+        await tap('[data-assistant-trigger="rail"]');
+        assert.ok(await page.waitFor({ selector: ".assistant-overlay.is-open" }));
+        const visible = await inPage<boolean>(`
+            const action = document.querySelector(".assistant-notice button");
+            const rect = action.getBoundingClientRect();
+            const x = rect.left + rect.width / 2;
+
+            return JSON.stringify(document.activeElement === action &&
+                action.contains(document.elementFromPoint(x, rect.top + 2)) &&
+                action.contains(document.elementFromPoint(x, rect.bottom - 2)));
+        `);
+
+        assert.ok(visible, "the setup action has focus and is visible from top to bottom");
+    } finally {
+        await page.evaluate(`(await import("/assistant-mode.js")).closeAssistant()`);
+        await fresh();
+    }
+});
 
 test(
     "Places navigation: a scoped viewer sees Find but no file tools or owner controls",
@@ -700,1439 +1042,129 @@ test(
     },
 );
 
-test("local Markdown file links use the viewer", real, async () => {
-    const linked = await newSession(app);
-
-    await say(
-        app,
-        linked,
-        [
-            "[web.env](web.env)",
-            "[Website](https://example.com/web.env)",
-            "[Unsafe](javascript:alert%281%29)",
-            '<a href="https://example.com" data-path="web.env">Forged</a>',
-        ].join("\n\n"),
-    );
-    await fresh();
-    await goTo(linked);
-    await reach({ path: `/s/${linked}` }, "the reply with file links");
-    await until(
-        async () =>
-            (await inPage<boolean>(
-                `return JSON.stringify(document.querySelector('.reply .md a[data-path="web.env"]') !== null)`,
-            )) === true,
-        "the rendered links",
-    );
-    const links = await inPage<
-        Record<string, { path: string | null; target: string | null; href: string | null }>
-    >(`
-        return JSON.stringify(Object.fromEntries(
-            [...document.querySelectorAll(".reply .md a")].map((link) => [link.textContent, {
-                path: link.getAttribute("data-path"),
-                target: link.getAttribute("target"),
-                href: link.getAttribute("href"),
-            }]),
-        ));
-    `);
-
-    assert.equal(links["web.env"]?.path, "web.env");
-    assert.equal(links["web.env"]?.target, null, "local links stay in the app");
-
-    for (const label of ["Website", "Unsafe", "Forged"]) {
-        assert.equal(links[label]?.path, null, `${label} stays outside the file viewer`);
-    }
-
-    assert.equal(links.Unsafe?.href, null, "unsafe schemes are still stripped");
-    await page.evaluate(`document.querySelector('.reply .md a[data-path="web.env"]').focus()`);
-    await page.press("Enter");
-    await reach({ sheet: "file", layers: 1 }, "the file opened by keyboard");
-    await until(
-        async () =>
-            (await inPage<boolean>(
-                `return JSON.stringify(document.querySelector(".file-viewer")?.textContent.includes("PORT=3000") === true)`,
-            )) === true,
-        "the environment file contents",
-    );
-});
-
-test("completed replies show stored message times across providers", real, async () => {
-    await fresh();
-    await goTo(first);
-    await until(
-        () =>
-            inPage<boolean>(`
-                return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${first});
-            `),
-        "the session view",
-    );
-    const expected = await inPage<{ text: string; dateTime: string; title: string }[]>(`
-        const { store } = await import("/store.js");
-        const { fromServer } = await import("/seen.js");
-        const today = new Date().setHours(10, 30, 0, 0);
-        const earlier = new Date(2020, 0, 2, 10, 30).getTime();
-        const entries = [
-            { id: 900101, kind: "assistant", provider: "anthropic", stopReason: "stop", at: today,
-                blocks: [{ type: "text", text: "Today's answer." }] },
-            { id: 900102, kind: "assistant", provider: "openai", stopReason: "stop", at: earlier,
-                blocks: [{ type: "text", text: "An older answer." }] },
-            { id: 900103, kind: "assistant", provider: "google", stopReason: "stop",
-                blocks: [{ type: "text", text: "An answer without a timestamp." }] },
-            { id: 900104, kind: "assistant", provider: "anthropic", stopReason: "toolUse", at: today,
-                blocks: [{ type: "text", text: "An intermediate step." }] },
-            { id: 900105, kind: "assistant", provider: "custom", stopReason: "stop", at: today,
-                blocks: [
-                    { type: "text", text: "Before thinking." },
-                    { type: "thinking", text: "Thinking." },
-                    { type: "text", text: "After thinking." },
-                ] },
-        ];
-
-        store.set({ view: { ...store.state.view,
-            entries: new Map(entries.map(entry => [entry.id, entry])),
-            order: entries.map(entry => entry.id),
-        } });
-
-        return JSON.stringify([today, earlier, today].map((at, index) => {
-            const date = new Date(fromServer(at));
-            const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-
-            return {
-                text: index === 1
-                    ? date.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + time
-                    : time,
-                dateTime: date.toISOString(),
-                title: date.toLocaleString(),
-            };
-        }));
-    `);
-
-    for (const viewport of [VIEWPORTS.mobile, VIEWPORTS.desktop]) {
-        await page.setViewport(viewport);
-        await until(
-            () =>
-                inPage<boolean>(`
-                    return JSON.stringify(document.querySelectorAll(".reply").length === 6);
-                `),
-            "completed and intermediate replies rendered",
-        );
-        const shown = await inPage<typeof expected>(`
-            return JSON.stringify([...document.querySelectorAll(".reply time")].map(time => ({
-                text: time.textContent,
-                dateTime: time.dateTime,
-                title: time.title,
-            })));
-        `);
-
-        assert.deepEqual(shown, expected, "one timestamp per completed answer with a stored time");
-        assert.equal(
-            await inPage<boolean>(`
-                return JSON.stringify([...document.querySelectorAll(".reply time")].every(time => {
-                    const bounds = time.getBoundingClientRect();
-
-                    return bounds.width > 0 && bounds.right <= innerWidth && getComputedStyle(time).opacity === "1";
-                }));
-            `),
-            true,
-            "timestamps remain visible without hovering and fit the viewport",
-        );
-    }
-
-    await page.evaluate(`(await import("/store.js")).openSheet({ type: "appearance" })`);
-    await until(
-        () =>
-            inPage<boolean>(`
-                return JSON.stringify(document.querySelector('.slot-layout[data-slot="reply"]') !== null);
-            `),
-        "reply layout controls",
-    );
-
-    try {
-        assert.equal(
-            await inPage<boolean>(`
-                return JSON.stringify(document.querySelector('[aria-label="Show Message time"]') !== null);
-            `),
-            true,
-            "message time is a configurable reply-slot item",
-        );
-        await tap('[aria-label="Show Message time"]');
-        await until(
-            () =>
-                inPage<boolean>(`
-                    return JSON.stringify(document.querySelectorAll(".reply time").length === 0);
-                `),
-            "message times hidden without hiding the reply actions",
-        );
-        assert.equal(
-            await inPage<boolean>(`
-                return JSON.stringify(document.querySelector(".reply .reaction-host") !== null);
-            `),
-            true,
-        );
-        await tap('[aria-label="Show Message time"]');
-        await until(
-            () =>
-                inPage<boolean>(`
-                    return JSON.stringify(document.querySelectorAll(".reply time").length === 3);
-                `),
-            "message times restored",
-        );
-        await tap('[aria-label="Move Message time later"]');
-        await until(
-            () =>
-                inPage<boolean>(`
-                    const actions = document.querySelector(".answer-actions");
-
-                    return JSON.stringify(actions.firstElementChild.matches(".reaction-host") &&
-                        actions.children[1].tagName === "TIME" &&
-                        actions.lastElementChild.textContent.trim() === "More");
-                `),
-            "message time moved after React, with More still last",
-        );
-    } finally {
-        await page.evaluate(`
-            (await import("/slots.js")).resetSlot("reply");
-            (await import("/store.js")).closeSheet();
-        `);
-    }
-});
-
-test(
-    "on a phone, an invite lasts as long as chosen, and the one it replaces ends",
-    real,
-    async () => {
-        const code = () =>
-            inPage<string | null>(
-                `return JSON.stringify(document.querySelector(".invite-code-value")?.textContent.replace(/\\s/g, "") ?? null)`,
-            );
-        const status = async (invite: string | null) =>
-            (await fetch(`${base}/join/${invite}`)).status;
-
-        await fresh();
-        await page.evaluate(`(await import("/store.js")).openSheet({ type: "invite" })`);
-        await until(async () => (await code()) !== null, "the first invite");
-        const first = await code();
-
-        await page.evaluate(
-            `[...document.querySelectorAll(".sheet .segmented button")].find((each) => each.textContent.trim() === "1 week").click()`,
-        );
-        await until(async () => ![null, first].includes(await code()), "the week's invite");
-        const week = await code();
-
-        assert.equal(await status(week), 200);
-        await until(async () => (await status(first)) === 410, "the 15 minutes' invite, ended");
-
-        await tap('.sheet label.check input[type="checkbox"]');
-        await until(async () => ![null, week].includes(await code()), "the owner's invite");
-        await until(async () => (await status(week)) === 410, "the week's invite, ended");
-        await tap('.sheet label.check input[type="checkbox"]');
-        await until(async () => (await code()) !== null, "a guest's invite again");
-        const steer = await code();
-
-        // Not for a frame does the sheet show an invite made for other settings: View only shows no Steer invite.
-        await page.evaluate(`
-            window.frames = [];
-            const watch = () => {
-                const on = document.querySelector(".sheet .segmented .on")?.textContent.trim();
-                const code = document.querySelector(".invite-code-value")?.textContent.replace(/\\s/g, "");
-
-                window.frames.push([on, code ?? null]);
-
-                if (window.frames.length < 60) {
-                    requestAnimationFrame(watch);
-                }
-            };
-
-            requestAnimationFrame(watch);
-            [...document.querySelectorAll(".sheet .segmented button")].find((each) => each.textContent.trim() === "View only").click();
-        `);
-        await until(async () => ![null, steer].includes(await code()), "the view-only invite");
-        const frames = await inPage<[string, string | null][]>(
-            `return JSON.stringify(window.frames)`,
-        );
-
-        assert.ok(
-            !frames.some(([on, shown]) => on === "View only" && shown === steer),
-            "no frame shows the Steer invite under View only",
-        );
-        const viewOnly = await code();
-
-        // New invite makes another and leaves the one before working; closing leaves the last one working.
-        await tap(".sheet .button.wide:last-of-type");
-        await until(async () => ![null, viewOnly].includes(await code()), "another invite");
-        const another = await code();
-
-        assert.equal(await status(viewOnly), 200, "the one before New invite still works");
-        await back();
-        await reach({ sheet: null, layers: 0 }, "closed");
-        assert.equal(await status(another), 200, "the last one shown still works");
-    },
-);
-
-/** A compacted view can keep recent entries whose ids also occur before its summary. */
-async function compactedView(): Promise<void> {
-    await fresh();
-    await goTo(first);
-    await until(
-        async () =>
-            await inPage<boolean>(`
-                return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${first});
-            `),
-        "the session view",
-    );
-    await page.evaluate(`
-        const { store, actions } = await import("/store.js");
-        const retained = { id: 900001, kind: "user", text: "retained message", images: 0, at: Date.now() };
-        const summary = { id: 900002, kind: "compaction", summary: "Earlier messages" };
-
-        window.earlierEntries = [retained];
-        actions.history = async () => window.earlierEntries;
-        store.set({ view: { ...store.state.view,
-            entries: new Map([[summary.id, summary], [retained.id, retained]]),
-            order: [summary.id, retained.id],
-        } });
-    `);
-    await until(
-        async () =>
-            await inPage<boolean>(`
-                return JSON.stringify([...document.querySelectorAll(".transcript button")]
-                    .some(each => each.textContent === "Show earlier messages"));
-            `),
-        "earlier history available",
-    );
-}
-
-test("a long open group draws its newest steps, and shows the rest when asked", real, async () => {
-    await fresh();
-    await goTo(first);
-    await until(
-        async () =>
-            await inPage<boolean>(`
-                return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${first});
-            `),
-        "the session view",
-    );
-    // A person's message, then a run of Pi's alone: 30 answers that each call a tool, and a result for each.
-    await page.evaluate(`
-        const { store } = await import("/store.js");
-        const entries = [{ id: 910000, kind: "user", text: "go", images: 0, at: Date.now() }];
-
-        for (let n = 1; n <= 30; n++) {
-            entries.push({ id: 910000 + n * 2, kind: "assistant", stopReason: "toolUse", at: Date.now(),
-                blocks: [{ type: "toolCall", id: "call" + n, name: "bash", args: { command: "echo " + n } }] });
-            entries.push({ id: 910001 + n * 2, kind: "toolResult", callId: "call" + n, text: String(n), at: Date.now() });
-        }
-
-        store.set({ view: { ...store.state.view,
-            entries: new Map(entries.map((entry) => [entry.id, entry])),
-            order: entries.map((entry) => entry.id),
-        } });
-    `);
-    const timeline = () =>
-        inPage<{ steps: number; earlier: string | null }>(`
-            const timeline = document.querySelector(".transcript .activity.open .timeline");
-
-            return JSON.stringify({
-                steps: timeline?.querySelectorAll(":scope > :not(.timeline-earlier)").length ?? 0,
-                earlier: timeline?.querySelector(".timeline-earlier")?.textContent.trim() ?? null,
-            });
-        `);
-
-    await until(async () => (await timeline()).steps > 0, "the open group");
-    assert.deepEqual(await timeline(), { steps: 24, earlier: "Show 6 earlier steps" });
-    await tap(".transcript .timeline-earlier");
-    await until(async () => (await timeline()).steps === 30, "all 30 steps");
-    assert.equal((await timeline()).earlier, null);
-});
-
-test("Keep activity folded opens and folds groups already on screen", real, async () => {
-    await fresh();
-    await goTo(first);
-    await until(
-        async () =>
-            await inPage<boolean>(`
-                return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${first});
-            `),
-        "the session view",
-    );
-    // The newest turn: a person's message, then one call of Pi's and its result.
-    await page.evaluate(`
-        const { store } = await import("/store.js");
-        const entries = [
-            { id: 920000, kind: "user", text: "go", images: 0, at: Date.now() },
-            { id: 920001, kind: "assistant", stopReason: "toolUse", at: Date.now(),
-                blocks: [{ type: "toolCall", id: "fold1", name: "bash", args: { command: "echo 1" } }] },
-            { id: 920002, kind: "toolResult", callId: "fold1", text: "1", at: Date.now() },
-        ];
-
-        store.set({ view: { ...store.state.view,
-            entries: new Map(entries.map((entry) => [entry.id, entry])),
-            order: entries.map((entry) => entry.id),
-        } });
-    `);
-    const groupOpen = () =>
-        inPage<boolean | null>(`
-            const group = document.querySelector(".transcript .activity");
-
-            return JSON.stringify(group === null ? null : group.classList.contains("open"));
-        `);
-    const fold = (on: boolean) =>
-        page.evaluate(`(async () => {
-            (await import("/theme.js")).setPrefs({ foldActivity: ${on} });
-        })()`);
-
-    await until(async () => (await groupOpen()) === true, "the group, open by default");
-
-    try {
-        // Without a redraw, the group keeps the state it was drawn with until a reload.
-        await fold(true);
-        await until(
-            async () => (await groupOpen()) === false,
-            "the group folds with the switch on",
-        );
-        await fold(false);
-        await until(
-            async () => (await groupOpen()) === true,
-            "the group opens with the switch off",
-        );
-    } finally {
-        await fold(false);
-    }
-});
-
-test("an open activity group draws a thought step", real, async () => {
-    await fresh();
-    await goTo(first);
-    await until(
-        async () =>
-            await inPage<boolean>(`
-                return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${first});
-            `),
-        "the session view",
-    );
-    await page.evaluate(`
-        const { store } = await import("/store.js");
-        const blocks = [{ type: "thinking", text: "Hmm." },
-            { type: "toolCall", id: "think1", name: "bash", args: { command: "echo 1" } }];
-        const entries = [{ id: 930000, kind: "user", text: "go", images: 0, at: Date.now() },
-            { id: 930001, kind: "assistant", stopReason: "toolUse", at: Date.now(), blocks },
-            { id: 930002, kind: "toolResult", callId: "think1", text: "1", at: Date.now() }];
-
-        store.set({ view: { ...store.state.view,
-            entries: new Map(entries.map((entry) => [entry.id, entry])),
-            order: entries.map((entry) => entry.id),
-        } });
-    `);
-    await until(
-        async () =>
-            await inPage<boolean>(
-                `return JSON.stringify(!!document.querySelector('.activity.open [data-part="thinking"]'))`,
-            ),
-        "the thought step in the open group",
-    );
-});
-
-test(
-    "a folded group keeps a lesson that waits in sight, as a card or a badge, until it is decided",
-    real,
-    async () => {
-        // A real run: the model calls the memory tool, and the server stores and sends the call and its result.
-        const id = await newSession(app);
-
-        await fresh();
-        await goTo(id);
-        await app.commands.submit(id, owner(app), {
-            text: "remember Folded lesson that waits.",
-            requestId: "fold-lesson-1",
-        });
-        await until(
-            async () => (await modelTexts(app, id)).join().includes("echo:"),
-            "the run that saved the lesson",
-            20_000,
-        );
-        // A later turn: the group is no longer the newest, so it folds.
-        await app.commands.submit(id, owner(app), { text: "again", requestId: "fold-lesson-2" });
-        await until(
-            async () => (await modelTexts(app, id)).join().includes("echo: again"),
-            "the later turn",
-            20_000,
-        );
-
-        const lesson = (await app.memory.view(id, owner(app))).lessons.find(
-            (each) => each.text === "Folded lesson that waits.",
-        )!;
-
-        assert.equal(lesson.pending, true);
-
-        const shown = () =>
-            inPage<{ open: boolean; cards: string[]; badge: string | null }>(`
-            const group = document.querySelector(".activity");
-
-            return JSON.stringify({
-                open: group?.classList.contains("open") ?? false,
-                cards: [...document.querySelectorAll(".activity > .activity-lessons .lesson-text")]
-                    .map((each) => each.textContent),
-                badge: document.querySelector(".activity-head .activity-lessons-badge")?.textContent.trim() ?? null,
-            });
-        `);
-        const setLook = (value: string) =>
-            page.evaluate(`(async () => {
-            (await import("/theme.js")).setPrefs({ foldedLessons: "${value}" });
-        })()`);
-
-        try {
-            await until(async () => {
-                const now = await shown();
-
-                return !now.open && now.cards.join() === "Folded lesson that waits.";
-            }, "the folded group, with the lesson's card under its line");
-            await setLook("badge");
-            await until(async () => {
-                const now = await shown();
-
-                return now.cards.length === 0 && now.badge === "1 lesson waits";
-            }, "the badge on the line instead of the card");
-            // Opened, the card shows at its step alone.
-            await tap(".activity-head");
-            await until(async () => {
-                const now = await shown();
-
-                return now.open && now.badge === null && now.cards.length === 0;
-            }, "the open group, without the badge");
-            await tap(".activity-head");
-            await setLook("card");
-            await until(async () => (await shown()).cards.length === 1, "the card again");
-            // Decided elsewhere: the server's word takes it away, with no polling.
-            await app.memory.change(
-                id,
-                work,
-                { userId: owner(app).id, byPi: false, name: "Owner" },
-                lesson.id,
-                "approve",
-                { text: lesson.text },
-            );
-            await until(async () => {
-                const now = await shown();
-
-                return now.cards.length === 0 && now.badge === null;
-            }, "no card once the lesson is approved");
-        } finally {
-            await setLook("card");
-            // The tests after this one count the project's lessons.
-            await app.memory
-                .change(
-                    id,
-                    work,
-                    { userId: owner(app).id, byPi: false, name: "Owner" },
-                    lesson.id,
-                    "remove",
-                )
-                .catch(() => undefined);
-        }
-    },
-);
-
-test(
-    "a lesson named by two calls shows at both by default, and at the newest alone with LESSON_CARDS.newestOnly",
-    real,
-    async () => {
-        const id = await newSession(app);
-
-        // Each turn ends with Pi's words: after a memory call, the echo of its result.
-        const turn = async (text: string, requestId: string, ends: string) => {
-            await app.commands.submit(id, owner(app), { text, requestId });
-            await until(
-                async () => (await modelTexts(app, id)).join().includes(ends),
-                `the turn "${text}"`,
-                20_000,
-            );
-        };
-
-        await fresh();
-        await goTo(id);
-        await turn("remember Twice named lesson.", "twice-1", "echo: Saved [");
-
-        const lesson = (await app.memory.view(id, owner(app))).lessons.find(
-            (each) => each.text === "Twice named lesson.",
-        )!;
-
-        // Pi changes it while it waits: the same lesson, a second call.
-        await turn(
-            `relesson ${lesson.id} Twice named lesson, changed.`,
-            "twice-2",
-            "echo: Updated [",
-        );
-        await turn("again", "twice-3", "echo: again");
-
-        const cards = () =>
-            inPage<number>(
-                `return JSON.stringify(document.querySelectorAll(".activity .lesson-call.waiting").length)`,
-            );
-        const newestOnly = (on: boolean) =>
-            page.evaluate(`(async () => {
-                (await import("/transcript.js")).LESSON_CARDS.newestOnly = ${on};
-                const { store } = await import("/store.js");
-
-                store.set({ memoryRev: (store.state.memoryRev ?? 0) + 1 });
-            })()`);
-
-        try {
-            await until(async () => (await cards()) === 2, "a card under each folded group");
-            await newestOnly(true);
-            await until(async () => (await cards()) === 1, "one card, at the newest call");
-            assert.equal(
-                await inPage<string>(`
-                    const groups = [...document.querySelectorAll(".activity")];
-
-                    return JSON.stringify(groups.findIndex((each) => each.querySelector(".lesson-call.waiting")) === groups.length - 1 ? "newest" : "older");
-                `),
-                "newest",
-            );
-        } finally {
-            await newestOnly(false);
-            await app.memory
-                .change(
-                    id,
-                    work,
-                    { userId: owner(app).id, byPi: false, name: "Owner" },
-                    lesson.id,
-                    "remove",
-                )
-                .catch(() => undefined);
-        }
-    },
-);
-
-test("earlier history does not repeat a message kept after compaction", real, async () => {
-    await compactedView();
-    await page.evaluate(`
-        [...document.querySelectorAll(".transcript button")]
-            .find(each => each.textContent === "Show earlier messages").click();
-    `);
-    await until(
-        async () =>
-            await inPage<boolean>(
-                `return JSON.stringify(document.querySelector(".history") !== null)`,
-            ),
-        "earlier history shown",
-    );
-    assert.equal(
-        await inPage<number>(
-            `return JSON.stringify(document.querySelectorAll("#entry-900001").length)`,
-        ),
-        1,
-    );
-});
-
-test("a late earlier-history response stays out of another conversation", real, async () => {
-    const other = await newSession(app);
-
-    await compactedView();
-    await page.evaluate(`
-        (await import("/store.js")).actions.history = () => new Promise(resolve => window.finishHistory = resolve);
-        [...document.querySelectorAll(".transcript button")]
-            .find(each => each.textContent === "Show earlier messages").click();
-    `);
-    await goTo(other);
-    await reach({ path: `/s/${other}` }, "the other conversation");
-    await page.evaluate(`
-        window.finishHistory(window.earlierEntries);
-        await new Promise(resolve => requestAnimationFrame(resolve));
-    `);
-    assert.equal(
-        await inPage<unknown>(
-            `return JSON.stringify((await import("/store.js")).store.state.history)`,
-        ),
-        null,
-    );
-});
-
-/** PiP closed and forgotten in this tab, so the tests after start without it. */
-async function noPip(): Promise<void> {
-    await page.evaluate(`
-        (await import("/pip.js")).closePip();
-        sessionStorage.removeItem("pocket.pip");
-        (await import("/person-storage.js")).personStorage.set("pip.draft", null);
-    `);
-    await until(
-        async () =>
-            (await inPage<boolean>(
-                `return JSON.stringify(document.querySelector(".pip-panel") === null)`,
-            )) === true,
-        "PiP's panel, gone",
-    );
-}
-
-test(
-    "/pip with words that cannot be sent leaves them in PiP's box, after its draft",
-    real,
-    async () => {
-        await fresh();
-        await page.setViewport(VIEWPORTS.desktop);
-        await page.evaluate(`
-        (await import("/person-storage.js")).personStorage.set("pip.draft", "a draft");
-        const fetched = window.fetch;
-        window.fetch = (url, init) =>
-            String(url).endsWith("/submit") ? Promise.reject(new TypeError("offline")) : fetched(url, init);
-        // Awaited: a promise the script leaves behind can be collected before it settles, which fails the call.
-        await (await import("/pip.js")).askPip("hello pip");
-    `);
-        await until(
-            async () =>
-                (await inPage<string | null>(
-                    `return JSON.stringify(document.querySelector(".pip-composer textarea")?.value ?? null)`,
-                )) === "a draft\n\nhello pip",
-            "the words, back in PiP's box after the draft",
-        );
-        await noPip();
-    },
-);
-
-test(
-    "a streamed update draws only the answer's last block, and not the session list",
-    real,
-    async () => {
-        await fresh();
-        // Wide, where the sidebar's list shows beside the session: a phone in a session draws no list at all.
-        await page.setViewport(VIEWPORTS.desktop);
-        await goTo(first);
-        await reach({ path: `/s/${first}` }, "the session");
-        await until(
-            async () =>
-                (await inPage<boolean>(
-                    `return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${Number(first)})`,
-                )) === true,
-            "its view",
-        );
-        const drawn = await inPage<{
-            kept: boolean;
-            text: string;
-            quiet: number;
-            same: number;
-            listed: string[];
-            image: string | null;
-        }>(`
-        const { h, options, render } = await import("preact");
-        const { Markdown } = await import("/ui.js");
-        const { store } = await import("/store.js");
-        const { browserModuleState } = await import("/extension-ui.js");
-        const settle = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));
-        const box = document.createElement("div");
-
-        // Extensions' browser modules load after the list shows, and each one that finishes draws every row again
-        // (extensionsRev): not what this measures. Under load that comes late, so wait for them first.
-        while (store.state.server.ui.some((each) => {
-            const status = browserModuleState(each.module)?.status;
-
-            return status !== "ready" && status !== "failed";
-        })) {
-            await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-
-        await settle();
-        await settle();
-        render(h(Markdown, { text: "First block.\\n\\n![x](a.png)\\n\\nSecond", cache: false }), box);
-        const first = box.querySelector("p");
-
-        render(h(Markdown, { text: "First block.\\n\\n![x](a.png)\\n\\nSecond, longer", cache: false }), box);
-        let rows = [];
-        const diffed = options.diffed;
-
-        let quiet = 0;
-        let same = 0;
-        let listed = [];
-
-        options.diffed = (vnode) => {
-            if (vnode.type?.name === "SessionRow") {
-                rows.push(vnode.props.session.title ?? "");
-            }
-
-            diffed?.(vnode);
-        };
-
-        try {
-            // An extension's async status fetch can bump extensionsRev right after load and redraw every row; retry if
-            // that unrelated revision changed during the probe.
-            for (let attempt = 0; attempt < 4; attempt++) {
-                const revBefore = store.state.extensionsRev;
-                const sessionsBefore = store.state.sessions;
-
-                rows = [];
-                store.set((state) => ({ view: { ...state.view } }));
-                await settle();
-                quiet = rows.length;
-                // The same sessions in a new list: no row has anything new to show.
-                store.set((state) => ({ sessions: [...state.sessions] }));
-                await settle();
-                same = rows.length - quiet;
-
-                rows = [];
-                // One session renamed: its row, and no other.
-                store.set((state) => ({
-                    sessions: state.sessions.map((session) =>
-                        session.id === ${Number(first)} ? { ...session, title: "Renamed here" } : session,
-                    ),
-                }));
-                await settle();
-                listed = rows;
-
-                if (store.state.extensionsRev === revBefore) {
-                    break;
-                }
-
-                store.set({ sessions: sessionsBefore });
-                await settle();
-            }
-        } finally {
-            options.diffed = diffed;
-        }
-
-        return JSON.stringify({ kept: box.querySelector("p") === first, text: box.textContent, quiet, same, listed, image: box.querySelector("img")?.getAttribute("src") ?? null });
-    `);
-
-        assert.ok(drawn.kept, "the first block stays as it was drawn");
-        assert.match(drawn.text, /Second, longer/, "the last block grows");
-        assert.match(drawn.image ?? "", /^\/api\//, "an image path points at the server");
-        assert.equal(drawn.quiet, 0, "a new view leaves the session list alone");
-        assert.equal(drawn.same, 0, "the same sessions again draw no row");
-        assert.deepEqual(drawn.listed, ["Renamed here"], "a changed session draws its row alone");
-    },
-);
-
-test("a reconnect that brings the same data keeps it, and draws no session row", real, async () => {
-    await fresh();
-
-    const after = await inPage<{ same: string[]; rows: number }>(`
-        const { options } = await import("preact");
-        const { connect, store } = await import("/store.js");
-        const settle = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));
-        const { browserModuleState } = await import("/extension-ui.js");
-        // Extensions' browser modules load after the list shows, and each one that finishes draws every row again
-        // (extensionsRev). A module goes on after that too: the Updates module asks the server for its status and
-        // updates its menu entry whenever the answer comes, which under load is any time. That is theirs, not the
-        // reconnect's, so the count below ignores a draw whose only new prop is extensionsRev.
-        const loading = () => store.state.server.ui.some((each) => {
-            const status = browserModuleState(each.module)?.status;
-
-            return status !== "ready" && status !== "failed";
-        });
-
-        while (loading()) {
-            await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-
-        await settle();
-        await settle();
-
-        // Every row's props as they are now: draw them all once with a new extensionsRev, and keep what each row got.
-        const baseline = new Map();
-        const early = options.diffed;
-
-        options.diffed = (vnode) => {
-            if (vnode.type?.name === "SessionRow") {
-                baseline.set(vnode.props.session.id, { ...vnode.props });
-            }
-
-            early?.(vnode);
-        };
-        store.set((state) => ({ extensionsRev: state.extensionsRev + 1 }));
-        await settle();
-        await settle();
-        options.diffed = early;
-
-        if (baseline.size === 0) {
-            throw new Error("no session row drew for the baseline");
-        }
-
-        const keys = ["me", "models", "guard", "server", "themeList", "folderFavorites", "sessions"];
-        const before = Object.fromEntries(keys.map((key) => [key, store.state[key]]));
-        const stream = store.state.streamId;
-        const Source = window.EventSource;
-        let rows = 0;
-        let received;
-        const listed = new Promise((resolve) => (received = resolve));
-        const diffed = options.diffed;
-
-        options.diffed = (vnode) => {
-            if (vnode.type?.name === "SessionRow") {
-                const was = baseline.get(vnode.props.session.id);
-                const props = Object.keys(vnode.props);
-
-                // A draw counts unless extensionsRev is new and every other prop is the one it had.
-                rows +=
-                    was !== undefined &&
-                    vnode.props.extensionsRev !== was.extensionsRev &&
-                    props.every((key) => key === "extensionsRev" || vnode.props[key] === was[key])
-                        ? 0
-                        : 1;
-            }
-
-            diffed?.(vnode);
-        };
-        // The reconnect's own list must arrive before identity and draws are checked.
-        window.EventSource = class extends Source {
-            constructor(url) {
-                super(url);
-                this.addEventListener("sessions", received, { once: true });
-            }
-        };
-
-        try {
-            connect();
-            await listed;
-            await settle();
-        } finally {
-            window.EventSource = Source;
-            options.diffed = diffed;
-        }
-
-        if (store.state.streamId === stream) {
-            throw new Error("the reconnect did not receive a new stream");
-        }
-
-        return JSON.stringify({ same: keys.filter((key) => store.state[key] !== before[key]), rows });
-    `);
-
-    assert.deepEqual(after.same, [], "every equal value keeps its identity");
-    assert.equal(after.rows, 0, "no session row draws again");
-});
-
-test("back to the list slides it in whole, and its rows do not rise in again", real, async () => {
+test("a delayed Chat send clears only the draft it sent", real, async () => {
     await fresh();
     await tap(row(first));
     await reach({ path: `/s/${first}` }, "the session");
+    await tap(".topbar .people-button");
+    assert.ok(await page.waitFor({ selector: ".chat-compose textarea" }));
+    const results = await inPage<string[][]>(`
+        const { actions, drafts, store } = await import("/store.js");
+        const chat = actions.chat;
+        const box = document.querySelector(".chat-compose textarea");
+        const button = document.querySelector(".chat-compose .send");
+        const tick = () => new Promise(requestAnimationFrame);
+        const edit = async (value) => {
+            box.value = value;
+            box.dispatchEvent(new InputEvent("input", { bubbles: true }));
+            await tick();
+        };
+        const results = [];
+
+        try {
+            for (const replacement of ["next", "sent", null]) {
+                let finish;
+
+                actions.chat = () => new Promise((resolve) => { finish = resolve; });
+                await edit("sent");
+                button.click();
+                await tick();
+
+                if (replacement !== null) {
+                    await edit("");
+                    await edit(replacement);
+                }
+
+                finish({ ok: true });
+                await tick();
+                results.push([box.value, drafts.get("chat-" + store.state.conversationId)]);
+            }
+        } finally {
+            actions.chat = chat;
+        }
+
+        return JSON.stringify(results);
+    `);
+
+    assert.deepEqual(results, [
+        ["next", "next"],
+        ["sent", "sent"],
+        ["", ""],
+    ]);
+});
+
+test(
+    "a Chat notification focuses the docked Chat, an ordinary visit focuses Pi",
+    real,
+    async () => {
+        await fresh();
+        await page.setViewport(VIEWPORTS.desktop);
+        const session = `${base}/s/${first}`;
+        const focused = (selector: string) =>
+            inPage<boolean>(`return JSON.stringify(document.activeElement.matches("${selector}"))`);
+
+        await page.navigate(`${session}?chat=1`);
+        await until(() => focused(".chat-compose textarea"), "focus in Chat");
+        assert.equal(
+            await page.evaluate("return location.pathname + location.search"),
+            `/s/${first}`,
+        );
+
+        await page.navigate(session);
+        await until(() => focused(".composer textarea"), "focus in Pi's box");
+        assert.ok(await page.waitFor({ selector: ".people .chat-compose" }));
+        await tap(".people-head button");
+        await fresh();
+    },
+);
+
+test("Chat keeps the active mention and the field visible in a short sheet", real, async () => {
+    await fresh();
+    await page.setViewport({ width: 568, height: 320, scale: 1, mobile: true });
+    await tap(row(first));
+    await reach({ path: `/s/${first}` }, "the session");
+    await tap(".topbar .people-button");
+    assert.ok(await page.waitFor({ selector: ".chat-compose textarea" }));
     await page.evaluate(`
-        window.listRoutes = [];
-        window.listRouteObserver = new MutationObserver((records) => {
-            window.listRoutes.push(...records.flatMap((record) =>
-                [record.target.dataset.route, record.oldValue]));
-        });
-        window.listRouteObserver.observe(document.documentElement, {
-            attributes: true, subtree: true, attributeFilter: ["data-route"], attributeOldValue: true,
-        });
+        const { store } = await import("/store.js");
+        const names = ["Jo", "Kay", "Lia", "Max", "Noor"];
+        const users = names.map(name => ({ name, id: name, role: "guest" }));
+
+        store.set({ users: [store.state.me, ...users] });
+        await new Promise(requestAnimationFrame);
+        const box = document.querySelector(".chat-compose textarea");
+
+        box.focus();
+        box.value = "@";
+        box.dispatchEvent(new InputEvent("input", { bubbles: true }));
     `);
-    await back();
-    await reach({ path: "/" }, "back to the list");
+    await page.press("ArrowUp");
+    await until(
+        () =>
+            inPage<boolean>(`
+                const box = document.activeElement;
+                const option = document.getElementById(box.getAttribute("aria-activedescendant"));
+                const visible = (element) => {
+                    const r = element.getBoundingClientRect();
 
-    const shown = await inPage<{ rows: number; animating: number; slide: boolean }>(`
-        await new Promise((resolve) => requestAnimationFrame(resolve));
-        const rows = [...document.querySelectorAll(".home-list .session-row")];
+                    return [2, r.height - 2].every(y =>
+                        element.contains(document.elementFromPoint(r.x + r.width / 2, r.top + y)));
+                };
 
-        window.listRouteObserver.disconnect();
-
-        return JSON.stringify({
-            rows: rows.length,
-            animating: rows.filter((each) => each.classList.contains("arriving") || each.getAnimations().length).length,
-            slide: window.listRoutes.includes("back"),
-        });
-    `);
-
-    assert.ok(shown.rows > 0, "the list shows its rows");
-    assert.equal(shown.animating, 0, "no row rises in again");
-    assert.ok(shown.slide, "the list slides in from the left");
+                return JSON.stringify(!!option && option.textContent.includes("Noor") &&
+                    visible(option) && visible(box) && visible(document.querySelector(".chat-compose .send")));
+            `),
+        "the last mention, Chat field and Send button",
+    );
+    await page.press("Enter");
+    assert.equal(await page.evaluate("return document.activeElement.value"), "@Noor ");
+    await fresh();
 });
-
-test(
-    "a session opened before shows again at once, and the server sends only what is new",
-    real,
-    async () => {
-        const other = await newSession(app);
-
-        await say(app, first, "kept here");
-        await fresh();
-        await tap(row(first));
-        await reach({ path: `/s/${first}` }, "the session");
-        const shownFirst = async () =>
-            (await inPage<boolean>(
-                `return JSON.stringify((document.querySelector('[data-part="transcript"]')?.textContent ?? "").includes("kept here"))`,
-            )) === true;
-
-        await until(shownFirst, "its message");
-        // Whole, as a tab keeps it: its light entries came whole after the first view.
-        await until(
-            async () =>
-                (await inPage<boolean>(`
-                const { store } = await import("/store.js");
-
-                return JSON.stringify(store.state.connection === "open" && ![...store.state.view.entries.values()].some((each) => each.partial));
-            `)) === true,
-            "its whole entries",
-        );
-        await goTo(other);
-        await reach({ path: `/s/${other}` }, "another session");
-        await say(app, first, "new while away");
-
-        // The tab's connection, watched: it opens again, on the session shown, and stays open for the switch back.
-        await inPage<boolean>(`
-        const { connect, store } = await import("/store.js");
-        const Source = window.EventSource;
-
-        window.__views = [];
-        window.__sources = 0;
-        window.EventSource = class extends Source {
-            constructor(url) {
-                super(url);
-                window.__sources++;
-                this.addEventListener("view", (event) => {
-                    const data = JSON.parse(event.data);
-
-                    window.__views.push({ id: data.conversation.id, order: data.order?.length ?? -1,
-                        orderFrom: data.orderFrom ?? null, entries: data.entries.map((each) => each.text ?? each.kind) });
-                });
-            }
-        };
-        connect();
-        window.EventSource = Source;
-
-        return "true";
-    `);
-        await until(
-            async () =>
-                (await inPage<boolean>(`
-                const { store } = await import("/store.js");
-
-                return JSON.stringify(store.state.connection === "open" && window.__views.length > 0);
-            `)) === true,
-            "connected again",
-        );
-
-        // Back: the kept session shows in the same frame as the switch, before the server is asked; then what came while
-        // away arrives, and nothing else of the session, on the connection the tab has.
-        const back = await inPage<{
-            drawn: boolean;
-            sources: number;
-            switches: string[];
-            views: { order: number; orderFrom: number | null; entries: string[] }[];
-        }>(`
-        const { navigate, store } = await import("/store.js");
-        const send = window.fetch;
-        const switches = [];
-
-        window.__views.length = 0;
-        window.fetch = (url, init) => {
-            if (String(url).endsWith("/api/switch")) {
-                switches.push(String(init.body));
-            }
-
-            return send(url, init);
-        };
-
-        try {
-            navigate(${Number(first)});
-            // What the switch put in the store, before any event came: the kept session, or none yet.
-            const drawn = window.__views.length === 0 && store.state.view.conversation?.id === ${Number(first)} &&
-                [...store.state.view.entries.values()].some((each) => each.text === "kept here");
-            const until = Date.now() + 5000;
-            const views = () => window.__views.filter((each) => each.id === ${Number(first)});
-
-            while (!views().some((each) => each.entries.includes("new while away")) && Date.now() < until) {
-                await new Promise((resolve) => setTimeout(resolve, 50));
-            }
-
-            return JSON.stringify({ drawn, sources: window.__sources, switches, views: views() });
-        } finally {
-            window.fetch = send;
-        }
-    `);
-
-        assert.ok(back.drawn, "the kept session shows before the server answers");
-        assert.equal(back.sources, 1, "no new connection");
-        assert.equal(back.switches.length, 1, "one switch");
-        assert.match(
-            JSON.parse(back.switches[0]!).have,
-            /^\d+\.\d+\.[0-9a-z]+\.[0-9a-f]{16}$/,
-            "the tab says what it kept",
-        );
-        assert.ok(back.views[0]!.orderFrom! > 0, "the view goes on from what the tab kept");
-        assert.deepEqual(
-            back.views.flatMap((each) => each.entries),
-            ["new while away", "assistant"],
-            "only what came while away",
-        );
-        await until(
-            async () =>
-                (await inPage<boolean>(
-                    `return JSON.stringify((document.querySelector('[data-part="transcript"]')?.textContent ?? "").includes("new while away"))`,
-                )) === true,
-            "the new message, shown",
-        );
-    },
-);
-
-test("a switch sent while the polling session starts again goes to the new one", real, async () => {
-    // A name that is not local, so the tab polls (`pollHere`); Chromium sends it to this computer.
-    const host = base.replace("127.0.0.1", "pocket.localhost");
-    const polling = await browsers.open(2);
-    const inPolling = async <T>(script: string): Promise<T> =>
-        JSON.parse(await polling.evaluate(script)) as T;
-
-    try {
-        await polling.navigate(`${host}/login?token=${encodeURIComponent(app.config.ownerToken)}`);
-        await until(
-            async () =>
-                (await inPolling<boolean>(`
-                const { store } = await import("/store.js");
-
-                return JSON.stringify(store.state.sessionsLoaded === true);
-            `)) === true,
-            "the signed-in page",
-            20_000,
-        );
-        await polling.evaluate(`localStorage.setItem("pocket.transport", "poll:" + Date.now())`);
-        await polling.navigate(`${host}/s/${first}`);
-        await until(
-            async () =>
-                (await inPolling<boolean>(`
-                const { store } = await import("/store.js");
-
-                const polled = performance.getEntriesByType("resource")
-                    .some((each) => each.name.includes("/api/poll?"));
-
-                return JSON.stringify(store.state.connection === "open" && polled &&
-                    store.state.view.conversation?.id === ${Number(first)});
-            `)) === true,
-            "the session, polled",
-            20_000,
-        );
-        // The next poll finds its session gone, and its answer waits until the tab has switched. That switch fails.
-        await polling.evaluate(`
-            const send = window.fetch;
-
-            window.__switches = [];
-            window.__release = {};
-            window.__asked = new Promise((resolve) => { window.__release.asked = resolve; });
-            window.fetch = async (url, init) => {
-                const path = String(url);
-
-                const again = path.startsWith("/api/poll?") && path.includes("&session=");
-
-                if (again && window.__release.poll === undefined) {
-                    const answer = send(path.replace(/&session=[^&]*&ack=\\d+/, ""), init);
-
-                    await new Promise((resolve) => {
-                        window.__release.poll = resolve;
-                        window.__release.asked();
-                    });
-
-                    return answer;
-                }
-
-                const switches = path.endsWith("/api/switch") &&
-                    window.__switches.push(JSON.parse(init.body).c);
-
-                if (switches === 1) {
-                    await new Promise((resolve) => { window.__release.switch = resolve; });
-
-                    return new Response("{}", { status: 409 });
-                }
-
-                return send(url, init);
-            };
-            "armed";
-        `);
-        // A new session in the list ends the poll on its way, so the next one goes out.
-        const other = await newSession(app);
-        const shown = await inPolling<{ id: number | null; switches: number[] }>(`
-            const { navigate, store } = await import("/store.js");
-            const streamId = store.state.streamId;
-
-            await window.__asked;
-            navigate(${Number(other)});
-
-            while (window.__release.switch === undefined) {
-                await new Promise((resolve) => setTimeout(resolve, 20));
-            }
-
-            window.__release.poll();
-
-            while (store.state.streamId === streamId) {
-                await new Promise((resolve) => setTimeout(resolve, 20));
-            }
-
-            window.__release.switch();
-            const until = Date.now() + 3000;
-
-            while (store.state.view.conversation?.id !== ${Number(other)} && Date.now() < until) {
-                await new Promise((resolve) => setTimeout(resolve, 50));
-            }
-
-            return JSON.stringify({
-                id: store.state.view.conversation?.id ?? null,
-                switches: window.__switches,
-            });
-        `);
-
-        assert.equal(shown.id, Number(other), "the session switched to shows");
-        assert.deepEqual(
-            shown.switches,
-            [other, other],
-            "the switch goes again, on the new session",
-        );
-    } finally {
-        await browsers.close(2);
-    }
-});
-
-test(
-    "a session kept on the device shows after a reload, and the server sends only what is new; another person's, or none when the server says so",
-    real,
-    async () => {
-        const session = await newSession(app);
-        const attach = app.attach.bind(app);
-        const attached: { id: number | null; have: string | null }[] = [];
-        const onDevice = () =>
-            inPage<number[]>(`
-            const { list } = await import("/session-cache.js");
-
-            return JSON.stringify((await list()).map((each) => each.id));
-        `);
-        const shown = (text: string) =>
-            until(
-                async () =>
-                    (await inPage<boolean>(
-                        `return JSON.stringify((document.querySelector('[data-part="transcript"]')?.textContent ?? "").includes(${JSON.stringify(text)}))`,
-                    )) === true,
-                text,
-            );
-
-        /** Reload the page on the session, and what its first connection said it had, once a view came. */
-        const reload = async () => {
-            attached.length = 0;
-            await page.reload();
-            await until(() => attached.length > 0, "a connection after the reload");
-
-            return attached[0]!;
-        };
-
-        app.attach = (client) => {
-            attached.push({
-                id: client.conversationId === undefined ? null : Number(client.conversationId),
-                have:
-                    client.have === undefined
-                        ? null
-                        : `${client.have.from}.${client.have.count}.${client.have.key}.${client.have.build}`,
-            });
-
-            return attach(client);
-        };
-
-        try {
-            await say(app, session, "kept on the device");
-            await fresh();
-            await goTo(session);
-            await reach({ path: `/s/${session}` }, "the session");
-            await shown("kept on the device");
-            // Saved a few seconds after it settles.
-            await until(
-                async () => (await onDevice()).includes(Number(session)),
-                "saved on the device",
-                15_000,
-            );
-            await say(app, session, "new since the reload");
-
-            // A reload: the tab's memory is gone, so what it says it has came from the device.
-            const again = await reload();
-
-            assert.equal(again.id, Number(session), "the connection names the session");
-            assert.match(
-                again.have ?? "",
-                new RegExp(`\\.${app.build}$`),
-                "the tab says what the device kept",
-            );
-            await shown("new since the reload");
-
-            // Another person's (here: the record says so): not shown, and not named to the server.
-            await inPage<boolean>(`
-            const disk = await import("/session-cache.js");
-            const found = await disk.read(${Number(session)});
-
-            await disk.save(${Number(session)}, found.record, { ...found.info, owner: "someone else" }, 1e9);
-
-            return "true";
-        `);
-            assert.equal((await reload()).have, null, "another person's is not used");
-
-            // The server keeps sessions out of devices: what was kept goes, and nothing is saved.
-            process.env.PI_POCKET_SESSION_CACHE = "off";
-            await reload();
-            await shown("new since the reload");
-            await until(async () => (await onDevice()).length === 0, "nothing on the device");
-            await new Promise((resolve) => setTimeout(resolve, 4000));
-            assert.deepEqual(await onDevice(), [], "nothing saved");
-            assert.equal((await reload()).have, null, "nothing named");
-        } finally {
-            delete process.env.PI_POCKET_SESSION_CACHE;
-            app.attach = attach;
-        }
-    },
-);
-
-test(
-    "what came while away slides in: at the bottom it glides up, scrolled up the reader stays put, and Wait for updates holds the session until it comes",
-    real,
-    async () => {
-        const session = await newSession(app);
-        const other = await newSession(app);
-        const long = (n: number) => `${"words to make the row a few lines long ".repeat(6)}${n}`;
-
-        for (let n = 1; n <= 8; n++) {
-            await say(app, session, long(n));
-        }
-
-        await fresh();
-        await goTo(session);
-
-        /** The session shown, whole, connected, and settled where `place` puts the reader. */
-        const settle = async (place: "bottom" | "up") => {
-            await until(
-                async () =>
-                    (await inPage<boolean>(`
-                    const { store } = await import("/store.js");
-
-                    return JSON.stringify(store.state.connection === "open" && store.state.view.conversation?.id === ${Number(session)} &&
-                        ![...store.state.view.entries.values()].some((each) => each.partial));
-                `)) === true,
-                "the session, whole",
-            );
-            await new Promise((resolve) => setTimeout(resolve, 600));
-            await page.evaluate(`
-                const scroller = document.querySelector(".pane > .scroller");
-
-                scroller.scrollTop = ${place === "bottom" ? "scroller.scrollHeight" : "scroller.scrollHeight - scroller.clientHeight - 600"};
-                scroller.dispatchEvent(new Event("scroll"));
-            `);
-            await new Promise((resolve) => setTimeout(resolve, 300));
-        };
-
-        /** Away to `other` while 2 messages come to the session, then back, watched frame by frame for 1.2 s. */
-        const awayAndBack = async (n: number) => {
-            const listed = () =>
-                inPage<string>(`
-                const { store } = await import("/store.js");
-                const each = store.state.sessions.find((one) => one.id === ${Number(session)});
-
-                return JSON.stringify(JSON.stringify([each?.updatedAt, each?.endedAt, each?.busy]));
-            `);
-            const before = await listed();
-
-            await goTo(other);
-            await reach({ path: `/s/${other}` }, "the other session");
-            await say(app, session, long(n));
-            await say(app, session, long(n + 1));
-            // The list the tab has says it changed, and that Pi is done there.
-            await until(async () => {
-                const now = await listed();
-
-                return now !== before && JSON.parse(now)[2] !== true;
-            }, "the list, changed");
-
-            return inPage<{
-                frames: { gap: number; first: number | null; boot: boolean; shift: number }[];
-                enter: number;
-                came: boolean;
-                held: boolean;
-            }>(`
-                const { navigate, store } = await import("/store.js");
-                const frames = [];
-                let watched = null;
-
-                navigate(${Number(session)});
-                // As the switch drew: held behind the loading screen, or the kept session shown.
-                const held = store.state.holding === ${Number(session)};
-
-                // Long enough for the glide (at most 1 s) after what came arrives.
-                const end = performance.now() + 2200;
-
-                while (performance.now() < end) {
-                    await new Promise((resolve) => requestAnimationFrame(resolve));
-                    const scroller = document.querySelector(".pane > .scroller");
-                    const column = scroller?.querySelector('[data-part="transcript"]');
-                    const rows = column ? [...column.querySelectorAll(".user-row")] : [];
-                    // The first row in view, as the reader sees it: its place on screen, frame to frame.
-                    watched ??= rows.find((row) => row.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top + 2) ?? null;
-                    const transform = column ? getComputedStyle(column).transform : "none";
-
-                    frames.push({
-                        gap: scroller ? Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) : -1,
-                        first: watched?.isConnected ? Math.round(watched.getBoundingClientRect().top) : null,
-                        boot: document.querySelector('[data-part="boot"]') !== null,
-                        shift: transform === "none" ? 0 : Math.round(new DOMMatrixReadOnly(transform).m42),
-                    });
-                }
-
-                const text = document.querySelector('[data-part="transcript"]')?.textContent ?? "";
-
-                return JSON.stringify({
-                    frames,
-                    enter: document.querySelectorAll('[data-part="transcript"] .user-row.enter').length,
-                    came: text.includes(${JSON.stringify(long(n + 1))}),
-                    held,
-                });
-            `);
-        };
-
-        // At the bottom: the new rows rise in, and the column glides up to them, ending at the bottom.
-        await settle("bottom");
-        const atBottom = await awayAndBack(9);
-
-        assert.ok(atBottom.came, "what came while away shows");
-        assert.ok(atBottom.enter >= 2, `the new rows animate in (${atBottom.enter})`);
-        assert.ok(
-            atBottom.frames.some((frame) => frame.shift > 0),
-            "the column glides up into place",
-        );
-        assert.ok(!atBottom.frames.some((frame) => frame.boot), "no loading screen");
-        assert.ok(Math.abs(atBottom.frames.at(-1)!.gap) < 2, "at the bottom once it has glided");
-
-        // Scrolled up: the new rows animate in below, the row in view does not move, and there is no glide.
-        await settle("up");
-        const scrolledUp = await awayAndBack(11);
-        const tops = scrolledUp.frames.map((frame) => frame.first).filter((top) => top !== null);
-
-        assert.ok(scrolledUp.came, "what came while away is there");
-        assert.ok(scrolledUp.enter >= 2, `the new rows animate in (${scrolledUp.enter})`);
-        assert.ok(
-            !scrolledUp.frames.some((frame) => frame.shift !== 0),
-            "no glide when scrolled up",
-        );
-        assert.ok(
-            Math.max(...tops) - Math.min(...tops) < 2,
-            `the row in view stays put (${Math.min(...tops)}..${Math.max(...tops)})`,
-        );
-        assert.ok(
-            scrolledUp.frames.at(-1)!.gap > 300,
-            "still where the reader was, not at the bottom",
-        );
-
-        // Wait for updates: the loading screen until what came arrives, then the session, whole, with nothing gliding.
-        await page.evaluate(`(await import("/theme.js")).setPrefs({ waitForUpdates: true })`);
-
-        try {
-            await settle("bottom");
-            const waited = await awayAndBack(13);
-
-            // The server here answers within a frame, so the loading screen may not be drawn at all.
-            assert.ok(waited.held, "held for its updates as the switch drew");
-            assert.ok(!atBottom.held && !scrolledUp.held, "not held without the setting");
-            assert.ok(
-                waited.frames.every((frame) => !frame.boot) || waited.frames.at(-1)!.boot === false,
-                "then the session",
-            );
-            assert.ok(waited.came, "with what came while away");
-            assert.ok(
-                !waited.frames.some((frame) => frame.shift !== 0),
-                "nothing glides: it shows whole",
-            );
-        } finally {
-            await page.evaluate(`(await import("/theme.js")).setPrefs({ waitForUpdates: false })`);
-        }
-    },
-);
 
 test("a session no longer shared is not kept, whatever the tab hears first", real, async () => {
     const other = await newSession(app);
     const theirs = await newSession(app);
     const guest = app.config.addUser("Ivy", "guest", [String(theirs), String(other)]);
-    // The guest's own browser: the owner's would ask before it switched accounts.
     const owners = page;
     const guests = new Browsers({
         dataDir: mkdtempSync(join(root, "mobile-ui-guest-")),
@@ -2157,7 +1189,6 @@ test("a session no longer shared is not kept, whatever the tab hears first", rea
             "the guest's list",
             20_000,
         );
-        // Open the shared session until its entries are whole (a tab keeps only such a view), then leave it.
         await goTo(theirs);
         await until(
             async () =>
@@ -2173,8 +1204,6 @@ test("a session no longer shared is not kept, whatever the tab hears first", rea
         await goTo(other);
         await reach({ path: `/s/${other}` }, "another session");
 
-        // Its connection loses the word that the session is missing, as one does when the tab leaves first (a reconnect
-        // sends the new hello and list before that word).
         await inPage<boolean>(`
             const { connect } = await import("/store.js");
             const Source = window.EventSource;
@@ -2204,7 +1233,6 @@ test("a session no longer shared is not kept, whatever the tab hears first", rea
             "connected again",
         );
 
-        // Back to it: kept, it shows at once.
         const shownAgain = await inPage<boolean>(`
             const { navigate, store } = await import("/store.js");
 
@@ -2225,8 +1253,6 @@ test("a session no longer shared is not kept, whatever the tab hears first", rea
             "the session, from the server",
         );
 
-        // The owner stops sharing it: the tab hears its new rights and list, not that the session is missing. Wherever
-        // it goes then, nothing of the session is kept.
         app.setAccess(owner(app), guest.user.id, { sessions: [String(other)] });
         await until(
             async () =>
@@ -2254,43 +1280,56 @@ test("a session no longer shared is not kept, whatever the tab hears first", rea
     }
 });
 
-test(
-    "the transcript stays at the bottom as an answer streams, and as a row grows",
-    real,
-    async () => {
-        const frames = () => new Promise((resolve) => setTimeout(resolve, 300));
-
-        await openWithRows(30);
-        await until(async () => (await gap()) < 2, "the bottom, once the rows show");
-
-        // Pi writes: the answer grows with no new entry, update after update.
-        for (let n = 1; n <= 3; n++) {
-            await page.evaluate(`
-            const { store } = await import("/store.js");
-            const text = "Streaming. ".repeat(${n * 60});
-
-            store.set((state) => ({ view: { ...state.view, live: { busy: true,
-                generation: { attempt: 0, message: { blocks: [{ type: "text", text }] } } } } }));
-            "written";
-        `);
-            await frames();
-            assert.ok((await gap()) < 2, `at the bottom after streamed update ${n}`);
+test("finishing streamed Markdown keeps a selection across unchanged blocks", real, async () => {
+    await fresh();
+    await goTo(first);
+    const kept = await inPage<boolean[]>(`
+        const { h, render } = await import("preact");
+        const { Markdown } = await import("/ui.js");
+        const box = document.body.appendChild(document.createElement("div"));
+        const selection = getSelection();
+        const draw = (text, cache, conversationId = 1) =>
+            render(h(Markdown, { text, cache, conversationId }), box);
+        const text = "Take the **ridge**.\\n\\nUse the *boardwalk*.\\n\\nReturn by";
+        const results = [];
+        for (const backwards of [false, true]) {
+            draw(text, false);
+            const start = box.querySelector("strong").firstChild;
+            const end = box.querySelector("em").firstChild;
+            const [anchor, focus] = backwards ? [end, start] : [start, end];
+            selection.setBaseAndExtent(anchor, 1, focus, 3);
+            const selected = selection.toString();
+            draw(text + " noon.", true);
+            results.push(selected.length > 0 && selection.toString() === selected &&
+                selection.anchorNode === anchor && selection.focusNode === focus &&
+                box.textContent.includes("noon."));
         }
-
-        // A row grows by itself, with no draw of the app (an image, a card that draws late).
-        await page.evaluate(`
-        const tall = document.createElement("div");
-
-        tall.style.height = "400px";
-        [...document.querySelectorAll(".transcript > *")].at(-1).append(tall);
+        draw("See [map][link].", false);
+        selection.selectAllChildren(box.querySelector("p"));
+        draw("See [map][link].\\n\\n[link]: https://example.org/", true);
+        results.push(box.querySelector("a")?.textContent === "map");
+        draw(text, false);
+        selection.selectAllChildren(box.querySelector("strong"));
+        draw(text, true, 2);
+        results.push(selection.isCollapsed && !box.querySelector(".md-part"));
+        render(null, box);
+        box.remove();
+        return JSON.stringify(results);
     `);
-        await frames();
-        assert.ok((await gap()) < 2, "at the bottom after a row grew by itself");
-    },
-);
+
+    assert.deepEqual(kept, [true, true, true, true]);
+});
 
 test("the sanitizer still takes out what is unsafe, every time", real, async () => {
-    await openWithRows(2);
+    await fresh();
+    await goTo(first);
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify((await import("/store.js")).store.state.view.conversation?.id === ${Number(first)})`,
+            ),
+        "the session's view",
+    );
 
     const unsafe = [
         "<script>window.hit = 1</script>",
@@ -2309,7 +1348,6 @@ test("the sanitizer still takes out what is unsafe, every time", real, async () 
 
             return box.innerHTML;
         };
-        // Twice: the settings kept from the first draw give the same result.
         return JSON.stringify({ first: draw(), second: draw() });
     `);
 
@@ -2322,237 +1360,6 @@ test("the sanitizer still takes out what is unsafe, every time", real, async () 
     assert.match(drawn.first, /<img[^>]+src="\/api\/c\/\d+\/file\?path=%2Ftmp%2Fshot\.png"/);
     assert.equal(await inPage<unknown>(`return JSON.stringify(window.hit ?? null)`), null);
 });
-
-// Issue #140: the circle that says how a call went keeps its own size while it waits for an approval.
-test("a call's mark keeps its circle while it waits for an approval", real, async () => {
-    // Lancet Guard is off by default; turn it on, asking about every call.
-    await app.setExtensionEnabled(owner(app), "guard.ts", true);
-    app.guard.judge = async (_tool, args) =>
-        ({
-            subject: String(args.command),
-            decision: { action: "ask", reason: "risky", source: "test", terminate: false },
-        }) as never;
-
-    const one = await newSession(app);
-
-    await fresh();
-    await goTo(one);
-    await app.commands.submit(one, owner(app), { text: "risky please", requestId: "mark-140" });
-
-    const mark = () =>
-        inPage<Record<string, string> | null>(`
-            const mark = document.querySelector('[data-part~="tool-call"][data-state="waiting"] [data-part~="step-mark"]');
-            const shape = mark && getComputedStyle(mark);
-
-            const size = getComputedStyle(document.documentElement).getPropertyValue("--step-mark-size").trim();
-
-            return JSON.stringify(shape && { width: shape.width, height: shape.height,
-                padding: shape.paddingTop, border: shape.borderTopWidth, size });
-        `);
-
-    await until(async () => (await mark()) !== null, "the call waiting", 20_000);
-    const shape = await mark();
-
-    // The circle is the size the look gives every step mark (19px in the app's own, 20px in Pocket's).
-    assert.match(shape!.size!, /^\d+px$/);
-    assert.deepEqual(shape, {
-        width: shape!.size,
-        height: shape!.size,
-        padding: "0px",
-        border: "0px",
-        size: shape!.size,
-    });
-});
-
-test("Pi's question shows its answers as buttons a thumb can tap", real, async () => {
-    // The test before fakes a guard that asks about every call.
-    await app.setExtensionEnabled(owner(app), "guard.ts", false);
-    const id = await newSession(app);
-    const heights = `return JSON.stringify([...document.querySelectorAll("button.ask-option")].map((b) => b.offsetHeight))`;
-
-    await fresh();
-    await goTo(id);
-    await app.commands.submit(id, owner(app), { text: "ask me", requestId: "ask-ui" });
-    await until(async () => (await inPage<number[]>(heights)).length === 2, "the answers", 20_000);
-    assert.ok((await inPage<number[]>(heights)).every((height) => height >= 44));
-    await page.evaluate(`document.querySelectorAll("button.ask-option")[1].click()`);
-    await page.evaluate(`document.querySelector(".approval.ask button[type=submit]").click()`);
-    await until(
-        async () => (await modelTexts(app, id)).join().includes("Database: SQLite"),
-        "the answer",
-    );
-});
-
-// Issue #131: a phone on its side with a notch. Another Chromium fakes the safe-area insets on its own page.
-test(
-    "with a notch, the rail, the top bar, and the message box clear it; with none, nothing moves",
-    real,
-    async (t) => {
-        const WIDTH = 844;
-        const NOTCH = 47;
-        const chrome = await Chromium.launch(chromium!, mkdtempSync(join(root, "insets-")), []);
-
-        t.after(() => chrome.kill());
-
-        /** A signed-in page on its side with `inset` pixels at each side; `run` evaluates a function body in it. */
-        async function visit(inset: number) {
-            const { connection } = chrome;
-            const { targetId } = await connection.send("Target.createTarget", {
-                url: "about:blank",
-            });
-            const { sessionId } = await connection.send("Target.attachToTarget", {
-                targetId,
-                flatten: true,
-            });
-            const send = (method: string, params: Record<string, unknown> = {}) =>
-                connection.send(method, params, sessionId);
-
-            const run = async <T>(body: string): Promise<T> => {
-                const answer = await send("Runtime.evaluate", {
-                    expression: `(async () => { ${body} })().then((value) => JSON.stringify(value ?? null))`,
-                    awaitPromise: true,
-                    returnByValue: true,
-                });
-
-                return JSON.parse(answer.result.value as string) as T;
-            };
-
-            await send("Emulation.setDeviceMetricsOverride", {
-                width: WIDTH,
-                height: 390,
-                deviceScaleFactor: 2,
-                mobile: true,
-            });
-            await send("Emulation.setSafeAreaInsetsOverride", {
-                insets: { top: 0, left: inset, bottom: 0, right: inset },
-            });
-            await send("Page.navigate", {
-                url: `${base}/login?token=${encodeURIComponent(app.config.ownerToken)}`,
-            });
-            await until(
-                () =>
-                    run<boolean>(`return !!document.querySelector(".mobile-rail")`).catch(
-                        () => false,
-                    ),
-                "the session list",
-                20_000,
-            );
-
-            return run;
-        }
-
-        /** Where the visible elements that match `selector` start and end across the screen. */
-        const edges = (run: Awaited<ReturnType<typeof visit>>, selector: string) =>
-            run<{ left: number; right: number }[]>(`
-            return [...document.querySelectorAll(${JSON.stringify(selector)})]
-                .map((element) => element.getBoundingClientRect())
-                .filter((box) => box.width > 0 && box.height > 0)
-                .map((box) => ({ left: Math.round(box.left), right: Math.round(box.right) }));
-        `);
-
-        /** Open the session from the list, and wait for its bar, thread, and message box to rest. */
-        const enter = async (run: Awaited<ReturnType<typeof visit>>) => {
-            await run(`(await import("/store.js")).navigate(${Number(first)})`);
-            await until(
-                () =>
-                    run<boolean>(`
-                    return [".topbar", ".pane > .scroller", ".composer-wrap .composer"].every((each) => document.querySelector(each))
-                        && document.getAnimations().every((each) => each.effect?.getComputedTiming().iterations === Infinity);
-                `),
-                "the conversation",
-            );
-        };
-
-        try {
-            const notched = await visit(NOTCH);
-
-            /** Every element that matches is past the notch on both sides, and there is at least one. */
-            const clear = async (selector: string) => {
-                const found = await edges(notched, selector);
-
-                assert.ok(found.length > 0, `${selector} shows`);
-                assert.ok(
-                    found.every((edge) => edge.left >= NOTCH && edge.right <= WIDTH - NOTCH),
-                    `${selector} is in the notch: ${JSON.stringify(found)}`,
-                );
-            };
-
-            await clear(".mobile-rail [data-nav]");
-            await enter(notched);
-            await clear(".topbar button");
-            await clear(".composer-wrap .composer");
-
-            const plain = await visit(0);
-
-            assert.deepEqual(await edges(plain, ".mobile-rail"), [{ left: 0, right: WIDTH }]);
-            await enter(plain);
-            assert.deepEqual(
-                await plain<string[]>(`
-                const pad = (selector) => getComputedStyle(document.querySelector(selector)).paddingLeft;
-
-                return [pad(".topbar"), pad(".pane > .scroller")];
-            `),
-                ["0px", "0px"],
-            );
-        } catch (error) {
-            if (error instanceof BrowserError) {
-                t.skip("this Chromium cannot fake safe-area insets");
-
-                return;
-            }
-
-            throw error;
-        }
-    },
-);
-
-test(
-    "Refresh in Changes reads the diffs on screen again, even when the file list is the same",
-    real,
-    async () => {
-        await fresh();
-
-        const requests = await inPage<{ before: number; after: number }>(`
-        const { store } = await import("/store.js");
-        const { DiffReview } = await import("/diff.js");
-        const { h, render } = await import("preact");
-        const box = document.createElement("div");
-        const fetched = window.fetch;
-        let diffs = 0;
-
-        window.fetch = async (url, ...args) => {
-            if (String(url).endsWith("/changes")) {
-                return new Response(JSON.stringify({ repo: { root: "/tmp", head: "abc" }, more: 0, piOnly: [],
-                    files: [{ path: "a.txt", kind: "modified", version: "5:1", added: 1, removed: 1 }] }));
-            }
-
-            if (String(url).includes("/changes/diff?")) {
-                diffs++;
-
-                return new Response("diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n");
-            }
-
-            return fetched(url, ...args);
-        };
-        document.body.append(box);
-        store.set({ conversationId: ${Number(first)} });
-        render(h(DiffReview, { active: false }), box);
-        store.subscribe(() => render(h(DiffReview, { active: false }), box));
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-
-        const before = diffs;
-
-        box.querySelector('[aria-label="Refresh"]').click();
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        window.fetch = fetched;
-
-        return JSON.stringify({ before, after: diffs });
-    `);
-
-        assert.equal(requests.before, 1);
-        assert.equal(requests.after, 2, "Refresh asks for the diff again");
-    },
-);
 
 test("a sent HEIC photo shows the JPEG the model got", real, async () => {
     const id = await newSession(app);
@@ -2588,292 +1395,3 @@ test("a sent HEIC photo shows the JPEG the model got", real, async () => {
     assert.match(thumbnail.path, /\/image\/\d+\/0$/, "the image stored in the message");
     assert.ok(thumbnail.width > 0);
 });
-
-test("a HEIC photo shows a stored image only where its place is sure", real, async () => {
-    const sources = await inPage<(string | null)[]>(`
-        const { attachedPictureSrc } = await import("/ui.js");
-        const heic = { path: "/u/a.heic", mime: "image/heic", size: 1000, noted: true };
-        const png = { path: "/u/b.png", mime: "image/png", size: 1000, noted: false };
-        const entry = (images, text) => ({ id: 7, images, text });
-
-        return JSON.stringify([
-            attachedPictureSrc(heic, [png, heic], entry(2), 1),
-            attachedPictureSrc({ ...heic, noted: false }, [heic], entry(1), 1),
-            attachedPictureSrc(heic, [png, heic], entry(1), 1),
-            attachedPictureSrc(heic, [heic, png], entry(2, "see @shot.png"), 1),
-            attachedPictureSrc(heic, [heic], entry(1, "see @notes.md"), 1),
-            attachedPictureSrc(png, [png], entry(0), 1),
-        ]);
-    `);
-
-    assert.deepEqual(sources, [
-        "/api/c/1/image/7/1",
-        null,
-        null,
-        null,
-        "/api/c/1/image/7/0",
-        "/api/c/1/file?path=%2Fu%2Fb.png",
-    ]);
-});
-
-test(
-    "Memory's scope switch lists that scope's lessons, and a lesson added goes there",
-    real,
-    async () => {
-        const writer = { userId: owner(app).id, byPi: false, name: "Owner" };
-
-        await app.memory.add(first, work, writer, {
-            text: "Project lesson one.",
-            scope: "project",
-        });
-        await app.memory.add(first, work, writer, {
-            text: "Everywhere lesson one.",
-            scope: "everywhere",
-        });
-        await fresh();
-        await goTo(first);
-        await page.evaluate(`(await import("/store.js")).openSheet({ type: "memory" })`);
-
-        const listed = () =>
-            inPage<{ texts: string[]; on: string; counts: string[] }>(`
-            return JSON.stringify({
-                texts: [...document.querySelectorAll(".sheet .lesson-text")].map((each) => each.textContent),
-                on: document.querySelector(".memory-scope button.on")?.getAttribute("aria-label") ?? "",
-                counts: [...document.querySelectorAll(".memory-scope-count")].map((each) => each.textContent),
-            });
-        `);
-        const shows = (texts: string[], what: string) =>
-            until(
-                async () => JSON.stringify((await listed()).texts) === JSON.stringify(texts),
-                what,
-            );
-
-        await shows(["Project lesson one."], "this project's lessons only");
-        assert.deepEqual((await listed()).counts, ["1", "1", "0"]);
-        assert.match((await listed()).on, /^This project: 1 lesson$/);
-        const labels = await inPage<string[]>(`
-            return JSON.stringify([...document.querySelectorAll(".memory-scope button")].map((each) => {
-                const fits = each.scrollWidth <= each.clientWidth;
-
-                return each.innerText.split("\\n")[0] + (fits ? "" : " (cut)");
-            }));
-        `);
-
-        assert.deepEqual(labels, ["Project", "Everywhere", "Session"]);
-        await tap(".memory-scope button:nth-child(2)");
-        await shows(["Everywhere lesson one."], "everywhere's lessons only");
-        // Added now, it goes where the switch points.
-        await page.evaluate(`
-        const box = document.querySelector(".lesson-add textarea");
-
-        box.value = "Everywhere lesson two.";
-        box.dispatchEvent(new Event("input", { bubbles: true }));
-    `);
-        await tap(".lesson-add .button.primary:not([disabled])");
-        await until(
-            async () => (await listed()).texts.includes("Everywhere lesson two."),
-            "the new lesson in the list",
-        );
-
-        const view = await app.memory.view(first, owner(app));
-
-        assert.equal(
-            view.lessons.find((lesson) => lesson.text === "Everywhere lesson two.")?.scope,
-            "everywhere",
-        );
-        await tap(".memory-scope button:nth-child(3)");
-        await shows([], "this session's lessons only");
-        await page.evaluate(`
-        const box = document.querySelector(".lesson-add textarea");
-
-        box.value = "Session lesson one.";
-        box.dispatchEvent(new Event("input", { bubbles: true }));
-    `);
-        await tap(".lesson-add .button.primary:not([disabled])");
-        await shows(["Session lesson one."], "the session's new lesson");
-        // Its room counts every lesson in force, one with a change that waits too.
-        const lessonId = (await app.memory.view(first, owner(app))).lessons.find(
-            (lesson) => lesson.text === "Session lesson one.",
-        )!.id;
-
-        await app.memory.change(first, work, { ...writer, byPi: true, name: "Pi" }, lessonId, {
-            text: "Session lesson one, changed.",
-        });
-        await until(
-            async () =>
-                (
-                    await inPage<string[]>(
-                        `return JSON.stringify([...document.querySelectorAll(".sheet .group-title")].map((each) => each.textContent))`,
-                    )
-                ).includes("This session · 1 of 20"),
-            "the session's room with the lesson that has a proposal",
-        );
-        assert.equal(
-            (await app.memory.view(first, owner(app))).lessons.find(
-                (lesson) => lesson.text === "Session lesson one.",
-            )?.scope,
-            "session",
-        );
-        // On a wide screen the sheet takes the wide sheets' room.
-        await page.setViewport(VIEWPORTS.desktop);
-        await until(
-            async () =>
-                (await inPage<number>(
-                    `return JSON.stringify(document.querySelector(".sheet").getBoundingClientRect().width)`,
-                )) > 700,
-            "a wide sheet",
-        );
-        await page.setViewport(VIEWPORTS.mobile);
-        await page.evaluate(`(await import("/store.js")).closeSheet()`);
-    },
-);
-
-test(
-    "Spend shows a team total without a limit and keeps member costs separate",
-    real,
-    async (t) => {
-        await fresh();
-        const lead = await newSession(app);
-        const child = await newSession(app);
-        const members = [
-            { id: Number(lead), title: "Plan the release", spent: 2 },
-            { id: Number(child), title: "Review the release", spent: 3 },
-        ];
-        let grouped = true;
-
-        t.mock.method(app.spend, "summary", () => {
-            const budget = app.sessionMeta(lead)?.budget;
-
-            return {
-                total: 7,
-                people: [],
-                sessions: [
-                    { ...members[0], ...(budget === undefined ? {} : { budget, spent: 5 }) },
-                    members[1],
-                    { id: Number(first), title: "Other work", spent: 2 },
-                ],
-                ...(grouped ? { teams: [{ lead: Number(lead), spent: 5, members }] } : {}),
-            };
-        });
-        const open = () =>
-            page.evaluate(`(await import("/store.js")).openSheet({ type: "spend" })`);
-        const rows = () =>
-            inPage<
-                string[][]
-            >(`return JSON.stringify([...document.querySelectorAll('.spend-row')].map(row =>
-        [row.querySelector('.grow').textContent.trim(), row.querySelector('.mono').textContent.trim()]))`);
-        const fits = () =>
-            inPage<boolean>(`return JSON.stringify([...document.querySelectorAll('.spend-row > :not(.grow)')]
-        .every(el => el.getBoundingClientRect().right <= el.closest('.sheet-list').getBoundingClientRect().right))`);
-
-        const setLimit = async (value: number) => {
-            await page.evaluate(`
-                const input = document.querySelector('.limit-edit input');
-                input.value = '${value}';
-                input.dispatchEvent(new Event('input', { bubbles: true }));
-            `);
-            await tap(".limit-edit .primary:not(:disabled)");
-        };
-
-        const expected = [
-            ["Team total", "$5.00"],
-            ["Plan the release", "$2.00"],
-            ["Review the release", "$3.00"],
-            ["Other work", "$2.00"],
-        ];
-
-        await open();
-        await until(async () => (await rows()).length > 0, "the spend rows");
-        assert.deepEqual(await rows(), expected);
-        assert.equal(await fits(), true, "the amounts and controls fit on a phone");
-        await tap('button[aria-label="Change team limit for Plan the release"]');
-        await setLimit(1_000_001);
-        await until(
-            () =>
-                inPage<boolean>(`return JSON.stringify((await import('/store.js')).store.state.notices
-            .some(notice => notice.message.includes('budget must be'))) `),
-            "the limit error",
-        );
-        assert.equal(
-            await inPage<string>(
-                `return JSON.stringify(document.querySelector('.limit-edit input').value)`,
-            ),
-            "1000001",
-            "a refused change keeps the draft",
-        );
-        await setLimit(10);
-        await until(
-            () =>
-                inPage<boolean>(
-                    `return JSON.stringify(document.querySelector('.spend-team-total').textContent.includes('limit $10.00'))`,
-                ),
-            "the saved team limit",
-        );
-        assert.equal(app.sessionMeta(lead)?.budget, 10);
-        assert.equal(app.sessionMeta(child)?.budget, undefined);
-        assert.deepEqual(
-            await rows(),
-            expected,
-            "the team limit does not replace the lead's own cost",
-        );
-        await page.setViewport(VIEWPORTS.desktop);
-        assert.equal(await fits(), true, "the same breakdown fits on desktop");
-
-        grouped = false;
-        await fresh();
-        await open();
-        await until(async () => (await rows()).length > 0, "the legacy summary");
-        assert.deepEqual(await rows(), [["Plan the release", "$5.00"], ...expected.slice(2)]);
-    },
-);
-
-test(
-    "a reply's wide Markdown table stays inside the transcript column on phone and desktop",
-    real,
-    async () => {
-        const id = await newSession(app);
-
-        await say(
-            app,
-            id,
-            `Wide table:\n\n| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 | Col7 | Col8 | Col9 | Col10 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| one-unbreakable-run-of-characters-far-longer-than-any-cell-could-hold | b | c | d | e | f | g | h | i | j |`,
-        );
-
-        for (const viewport of [VIEWPORTS.mobile, VIEWPORTS.desktop]) {
-            await page.setViewport(viewport);
-            await page.navigate(`${base}/s/${Number(id)}`);
-            await until(
-                async () =>
-                    (await inPage<boolean>(
-                        `return JSON.stringify(document.querySelector('[data-part~="reply"] .md table') !== null)`,
-                    )) === true,
-                "the reply table",
-                20_000,
-            );
-            const measured = await inPage<{
-                tableRight: number;
-                wordsRight: number;
-                scrollWidth: number;
-                clientWidth: number;
-                scrollerScrollW: number;
-                scrollerClientW: number;
-            }>(`
-            const scroller = document.querySelector(".scroller");
-            const table = document.querySelector('[data-part~="reply"] .md table');
-
-            return JSON.stringify({
-                tableRight: Math.round(table.getBoundingClientRect().right),
-                wordsRight: Math.round(table.closest(".md").getBoundingClientRect().right),
-                scrollWidth: table.scrollWidth,
-                clientWidth: table.clientWidth,
-                scrollerScrollW: scroller.scrollWidth,
-                scrollerClientW: scroller.clientWidth,
-            });
-        `);
-
-            assert.ok(measured.tableRight <= measured.wordsRight + 1);
-            assert.equal(measured.scrollerScrollW, measured.scrollerClientW);
-            assert.ok(measured.scrollWidth > measured.clientWidth);
-        }
-    },
-);

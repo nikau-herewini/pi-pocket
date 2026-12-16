@@ -1,8 +1,17 @@
 // Model providers: signing in and out, the models subagents may use, and the dialog a
 // sign-in uses to ask for a code or a key.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { api, attempt, closeSheet, closeSignIn, signInAnswered, store } from "../store.js";
-import { html, Icon, Loader, MODEL_SEARCH_AT, Sheet } from "../ui.js";
+import {
+    api,
+    attempt,
+    closeSheet,
+    closeSignIn,
+    openSheet,
+    signInAnswered,
+    store,
+} from "../store.js";
+import { motionLevel } from "../theme.js";
+import { DESKTOP, html, Icon, Loader, MODEL_SEARCH_AT, Sheet } from "../ui.js";
 import { RefreshModelsButton, RefreshModelsStatus } from "../model-refresh.js";
 import { favoriteModels, setModelFavorite } from "../model-favorites.js";
 import { EndpointForm, removeCustomProvider, useCustomProviders } from "./custom-providers.js";
@@ -99,8 +108,7 @@ function SubagentModels({ names }) {
         </div>
         <${RefreshModelsStatus} />
         <p class="muted small">
-            <strong>Checkbox:</strong> models subagents and linked sessions may use. With none checked, they use the
-            session's model. <strong>Star:</strong> only a shortcut in your model picker; it changes no permission.
+            Checked models can be picked by subagents and linked sessions (none = session's model). Stars only pin favorites.
         </p>
         <div class="segmented model-filters" role="group" aria-label="Filter models">
             ${[
@@ -207,7 +215,6 @@ function ClassifierModel({ providers }) {
     const [models, setModels] = useState(null);
     const [error, setError] = useState(null);
     const [asked, setAsked] = useState(null);
-    const [busyLocal, setBusyLocal] = useState(false);
 
     const load = async () => {
         setError(null);
@@ -230,6 +237,7 @@ function ClassifierModel({ providers }) {
 
     const value = asked ?? chosen ?? "";
     const listed = (models ?? []).some((model) => model.spec === value);
+    const missing = value === local?.spec ? "not downloaded" : "not signed in";
 
     const change = async (next) => {
         setAsked(next);
@@ -237,26 +245,10 @@ function ClassifierModel({ providers }) {
         setAsked(null);
     };
 
-    const downloadLocal = async () => {
-        setBusyLocal(true);
-        await attempt(() => api("classifier/local/setup", {}));
-        setBusyLocal(false);
-    };
-
-    const removeLocal = async () => {
-        setBusyLocal(true);
-        await attempt(() => api("classifier/local", undefined, { method: "DELETE" }));
-        setBusyLocal(false);
-        await load();
-    };
-
     return html`<div class="limit-wait">
         <label class="small" for="classifier-model">Classifier model</label>
         <p class="muted small">
-            Used by the features that read text with a classifier (relay triage, run outcomes, stall
-            verdicts, PiP search, screenshots, memory suggestions) unless their own setting names another.
-            Pi Pocket chooses none for you: the text those features read goes to this model's provider
-            (or stays on this machine when using Pulse Nano locally). Empty: they do nothing.
+            Default for classifier features. Text goes to this provider, or stays local with Pulse Nano. None = off.
         </p>
         ${
             error &&
@@ -275,7 +267,7 @@ function ClassifierModel({ providers }) {
                 value !== "" &&
                 !listed &&
                 html`<option value=${value}>
-                    ${value} (${value === local?.spec ? "not downloaded" : "not signed in"})
+                    ${missing === "not signed in" ? "Not signed in" : "Not downloaded"}: ${value}
                 </option>`
             }
             ${(models ?? []).map(
@@ -284,67 +276,33 @@ function ClassifierModel({ providers }) {
             )}
         </select>
         ${
+            // A narrow select cuts off the end of its text.
+            models !== null &&
+            value !== "" &&
+            !listed &&
+            html`<p class="warn small">
+                ${value} is ${missing}. Choose another, or ${
+                    value === local?.spec ? "set it up in Pocket Models" : "sign in to its provider"
+                }.
+            </p>`
+        }
+        ${
             local &&
-            html`<div class="provider-row" style="margin-top:8px;">
-                <div class="provider-info">
-                    <div class="small"><strong>Pulse Nano (Local CPU · Experimental)</strong></div>
-                    <div class="muted small">${local.detail}</div>
-                    <div class="muted small">
-                        Experimental short-context local model for run outcomes, stall checks, memory
-                        suggestions, and PiP search; may misread long inputs. Relay inbound and
-                        outbound screening requires a cloud classifier.
-                    </div>
-                </div>
-                <div class="provider-actions">
-                    ${
-                        local.state === "missing" || local.state === "failed"
-                            ? html`<button
-                                  type="button"
-                                  class="small"
-                                  disabled=${busyLocal}
-                                  onClick=${downloadLocal}
-                              >
-                                  ${busyLocal ? "Starting…" : "Set up local model"}
-                              </button>`
-                            : null
-                    }
-                    ${
-                        local.state === "downloading"
-                            ? html`<span class="muted small">Setting up…</span>`
-                            : null
-                    }
-                    ${
-                        local.state === "ready" && value !== local.spec
-                            ? html`<button
-                                  type="button"
-                                  class="small"
-                                  disabled=${busyLocal}
-                                  onClick=${() => change(local.spec)}
-                              >
-                                  Use local
-                              </button>`
-                            : null
-                    }
-                    ${
-                        local.state === "ready"
-                            ? html`<button
-                                  type="button"
-                                  class="small ghost"
-                                  disabled=${busyLocal}
-                                  onClick=${removeLocal}
-                              >
-                                  Remove
-                              </button>`
-                            : null
-                    }
-                </div>
-            </div>`
+            html`<p class="muted small">
+                ${"Set up local Pulse Nano (English text only for now) in "}<button
+                    type="button"
+                    class="link"
+                    onClick=${() => openSheet({ type: "models" })}
+                >
+                    Pocket Models</button
+                >.
+            </p>`
         }
         ${
             models !== null &&
             models.length === 0 &&
             html`<p class="muted small">
-                No classifier models yet: download Pulse Nano locally above, or sign in to a provider
+                No classifier models yet: set up Pulse Nano in Pocket Models, or sign in to a provider
                 that has them (TypeSafe, OpenRouter, Cloudflare Workers AI, OpenCode, OpenAI, GitHub
                 Copilot).
             </p>`
@@ -375,8 +333,7 @@ function LimitWait() {
     return html`<div class="limit-wait">
         <div class="small">Wait for a limit</div>
         <p class="muted small">
-            When a provider's limit stops a run, it waits for the limit to clear, up to this long, and goes on by
-            itself. A limit that clears later makes it fail with the time.
+            Auto-resume if a rate limit clears within this window; longer waits fail.
         </p>
         <div class="segmented" role="group" aria-label="How long to wait for a limit">
             ${LIMIT_WAIT.map(
@@ -429,8 +386,7 @@ function aboutOf(provider, endpoint) {
 
     const account = provider.label || SOURCES[provider.source] || provider.source;
     const signIn = provider.needsSignIn
-        ? "the sign-in expired and could not be renewed: sign in again. Until then, sessions " +
-          "on its models fail, and PiP and subagents on other models do not use them"
+        ? "sign-in expired — sign in again (sessions on its models will fail until then)"
         : provider.configured
           ? `signed in${account ? ` · ${account}` : ""}`
           : "not configured";
@@ -458,7 +414,7 @@ function RowPanel({ open, children }) {
             return undefined;
         }
 
-        const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const still = motionLevel() === "reduced";
         const timer = setTimeout(
             () => {
                 kept.current = null;
@@ -484,11 +440,15 @@ function RowPanel({ open, children }) {
 /** The endpoint form's value while it adds one: no endpoint id has a colon. */
 const ADDING = ":add";
 
+// The same query as `.providers-sheet.with-side` in `style.css`.
+const SPLIT = matchMedia("(min-width: 1000px), (min-width: 960px) and (pointer: fine)");
+
 export function ProvidersSheet() {
     const { me, auth } = store.state;
     const [providers, setProviders] = useState(null);
     const [loadError, setLoadError] = useState(null);
     const [query, setQuery] = useState("");
+    const [split, setSplit] = useState(SPLIT.matches);
     const loginButton = useRef(null);
 
     const load = async () => {
@@ -504,6 +464,13 @@ export function ProvidersSheet() {
     useEffect(() => {
         load();
     }, [store.state.models]);
+    useEffect(() => {
+        const change = () => setSplit(SPLIT.matches);
+
+        SPLIT.addEventListener("change", change);
+
+        return () => SPLIT.removeEventListener("change", change);
+    }, []);
     useLayoutEffect(() => {
         if (!auth) {
             loginButton.current?.focus();
@@ -516,7 +483,20 @@ export function ProvidersSheet() {
     const [endpointForm, setEndpointForm] = useState(null);
     const customIds = new Set((custom.list ?? []).map((endpoint) => endpoint.id));
 
-    const openEndpointForm = (id) => setEndpointForm((was) => (was === id ? null : id));
+    const endpointButton = useRef(null);
+
+    const openEndpointForm = (id, button) => {
+        endpointButton.current = button;
+        setEndpointForm((was) => (was === id ? null : id));
+    };
+
+    const cancelEndpointForm = () => {
+        setEndpointForm(null);
+
+        if (DESKTOP.matches) {
+            endpointButton.current?.focus();
+        }
+    };
 
     const endpointSaved = () => {
         setEndpointForm(null);
@@ -549,9 +529,7 @@ export function ProvidersSheet() {
                   adds: true,
                   models: 0,
                   words: "custom endpoint local self-hosted ollama lm studio vllm llama.cpp proxy",
-                  about:
-                      "Any server with the OpenAI API (Ollama, LM Studio, vLLM, a proxy): " +
-                      "a URL, a key, and its models",
+                  about: "Ollama, LM Studio, vLLM, or any OpenAI-compatible server",
               },
           ]
         : [];
@@ -609,7 +587,7 @@ export function ProvidersSheet() {
                           key=${endpointForm}
                           editing=${custom.list?.find((endpoint) => endpoint.id === endpointForm)}
                           onDone=${endpointSaved}
-                          onCancel=${() => setEndpointForm(null)}
+                          onCancel=${cancelEndpointForm}
                       />`
             }
         <//>
@@ -636,6 +614,11 @@ export function ProvidersSheet() {
                 provider.needsSignIn &&
                 html`<div class="muted small mono provider-why">${provider.needsSignIn}</div>`
             }
+            ${
+                // A sign-in Pi holds for Pi alone, which Pi Pocket does not offer: why, in the server's words.
+                provider.piOnly &&
+                html`<div class="small warn provider-pi-only">${provider.piOnly}</div>`
+            }
         </div>
         ${
             owner &&
@@ -645,7 +628,7 @@ export function ProvidersSheet() {
                     html`<button
                         class="button small"
                         aria-expanded=${endpointForm === ADDING}
-                        onClick=${() => openEndpointForm(ADDING)}
+                        onClick=${(event) => openEndpointForm(ADDING, event.currentTarget)}
                     >
                         Add
                     </button>`
@@ -655,7 +638,7 @@ export function ProvidersSheet() {
                     html`<button
                             class="button small"
                             aria-expanded=${endpointForm === provider.id}
-                            onClick=${() => openEndpointForm(provider.id)}
+                            onClick=${(event) => openEndpointForm(provider.id, event.currentTarget)}
                         >
                             Edit
                         </button>
@@ -700,31 +683,77 @@ export function ProvidersSheet() {
         }
     </div>`;
 
+    const names = Object.fromEntries((providers ?? []).map((each) => [each.id, each.name]));
+    const settings = owner
+        ? [
+              Array.isArray(store.state.server?.subagentModels) && [
+                  "providers-subagents",
+                  "Subagent models",
+                  html`<${SubagentModels} names=${names} />`,
+              ],
+              store.state.server?.classifierModel !== undefined && [
+                  "providers-classifier",
+                  "Classifier model",
+                  html`<${ClassifierModel} providers=${providers} />`,
+              ],
+              typeof store.state.server?.limitWaitHours === "number" && [
+                  "providers-limit-wait",
+                  "Wait for a limit",
+                  html`<${LimitWait} />`,
+              ],
+          ].filter(Boolean)
+        : [];
+    const below = !split && settings.length > 0;
+    const defaults = settings.filter(([id]) => id !== "providers-subagents");
+
     return html`<${Sheet}
         title="Providers"
+        size=${owner ? "wide" : "list"}
         onClose=${closeSheet}
         className=${`providers-sheet ${owner ? "with-side" : ""}`}
     >
         <div class="providers-layout">
             ${
                 owner &&
+                split &&
                 html`<aside class="providers-side" aria-label="Subagent models">
-                    <${SubagentModels}
-                        names=${Object.fromEntries(
-                            (providers ?? []).map((each) => [each.id, each.name]),
-                        )}
-                    />
+                    <${SubagentModels} names=${names} />
                 </aside>`
             }
             <div class="providers-main">
+                ${
+                    below &&
+                    html`<nav class="providers-jumps" aria-label="Provider settings">
+                        <span class="small muted">Settings below</span>
+                        ${settings.map(
+                            ([id, label]) => html`<button
+                                type="button"
+                                class="button small"
+                                key=${id}
+                                onClick=${() => document.getElementById(id)?.focus()}
+                            >
+                                ${label}
+                            </button>`,
+                        )}
+                    </nav>`
+                }
                 ${auth && !authInList && html`<${AuthDialog} inline=${true} />`}
-                ${owner && html`<${ClassifierModel} providers=${providers} />`}
-                ${owner && html`<${LimitWait} />`}
+                ${
+                    split &&
+                    defaults.length > 0 &&
+                    (DESKTOP.matches
+                        ? html`<details class="provider-defaults">
+                              <summary>${defaults.map(([, label]) => label).join(" · ")}</summary>
+                              ${defaults.map(([, , body]) => body)}
+                          </details>`
+                        : defaults.map(([, , body]) => body))
+                }
                 <label class="search">
                     <${Icon} name="search" size=${16} />
                     <input
                         type="search"
                         aria-label="Search providers"
+                        autofocus=${DESKTOP.matches && !auth}
                         placeholder="Search providers"
                         value=${query}
                         onInput=${(event) => setQuery(event.currentTarget.value)}
@@ -758,6 +787,23 @@ export function ProvidersSheet() {
                     </section>`,
                 )}
             </div>
+            ${
+                below &&
+                html`<section class="providers-settings" aria-label="Provider settings">
+                    ${settings.map(
+                        ([id, label, body]) => html`<div
+                            class="providers-setting"
+                            id=${id}
+                            key=${id}
+                            tabindex="-1"
+                            aria-label=${label}
+                            role="group"
+                        >
+                            ${body}
+                        </div>`,
+                    )}
+                </section>`
+            }
         </div>
     <//>`;
 }
@@ -816,11 +862,10 @@ function AuthFrame({ title, onClose, inline, focusKey, children }) {
             </div>
             ${content}
         </section>`
-        : html`<${Sheet} title=${title} onClose=${onClose}>${content}<//>`;
+        : html`<${Sheet} title=${title} size="small" onClose=${onClose}>${content}<//>`;
 }
 
-export function AuthDialog({ inline = false }) {
-    const { auth } = store.state;
+export function AuthDialog({ inline = false, auth = store.state.auth }) {
     const [value, setValue] = useState("");
 
     // Each question starts empty, also one that came before the reply to the answer before it.
@@ -910,6 +955,7 @@ export function AuthDialog({ inline = false }) {
                         <input
                             type=${prompt.type === "secret" ? "password" : "text"}
                             aria-label=${prompt.message}
+                            autofocus=${!inline && matchMedia("(pointer: fine)").matches}
                             autocomplete="off"
                             placeholder=${prompt.placeholder ?? ""}
                             value=${value}

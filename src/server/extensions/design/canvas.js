@@ -85,10 +85,10 @@ export function createCanvas(env) {
                 class="dsn-zoom-value"
                 title=${
                     zoom === "width"
-                        ? "The width of the room, the page scrolls. Tap for the whole page."
+                        ? "Fit width (tap for fit page)"
                         : zoom === "fit"
-                          ? "The whole page in the room. Tap for 100%."
-                          : "Tap to fit the room"
+                          ? "Fit page (tap for 100%)"
+                          : "Tap to fit"
                 }
                 onClick=${() => env.setZoom(nextZoom(following ? zoom : 1, narrow))}
             >
@@ -413,7 +413,10 @@ export function createCanvas(env) {
                     ${supported ? "Tap text to change it" : "Editing needs the frame's inspector"}
                 </div>`
             }
-            <${ZoomBar} s=${s} size=${size} scale=${scale} />
+            ${
+                (roomSize.h === 0 || roomSize.h >= (s.dock === null ? 200 : 360)) &&
+                html`<${ZoomBar} s=${s} size=${size} scale=${scale} />`
+            }
         </div>`;
     }
 

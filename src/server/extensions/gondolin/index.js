@@ -12,7 +12,7 @@ function folderName(path) {
 }
 
 export default function setup(pocket) {
-    const { html, useEffect, useState } = pocket;
+    const { html, useEffect, useRef, useState } = pocket;
 
     if (typeof pocket.style === "function") {
         pocket.style("style.css");
@@ -164,6 +164,7 @@ export default function setup(pocket) {
         const [commitMessage, setCommitMessage] = useState("");
         const [applying, setApplying] = useState(false);
         const [applied, setApplied] = useState(null);
+        const [applyError, setApplyError] = useState("");
         const [reloadCount, setReloadCount] = useState(0);
 
         useEffect(() => {
@@ -186,6 +187,8 @@ export default function setup(pocket) {
                 })
                 .catch((err) => {
                     if (active) {
+                        // The diff read before is out of date: it must not say "No changes", or be applied.
+                        setData(null);
                         setError(err.message);
                     }
                 })
@@ -203,7 +206,7 @@ export default function setup(pocket) {
         async function handleApply(event) {
             event.preventDefault();
             setApplying(true);
-            setError("");
+            setApplyError("");
 
             try {
                 const res = await pocket.api(`sandboxes/${encodeURIComponent(sandboxId)}/apply`, {
@@ -216,7 +219,7 @@ export default function setup(pocket) {
                 setApplied(res);
                 pocket.notify("info", `Applied to new branch ${res.branch}.`);
             } catch (err) {
-                setError(err.message);
+                setApplyError(err.message);
             } finally {
                 setApplying(false);
             }
@@ -302,8 +305,9 @@ export default function setup(pocket) {
                     }
                     ${
                         data.files?.length === 0
-                            ? html`<p class="muted">No changes in /workspace.</p>`
-                            : html`<div>
+                            ? !(data.blocked?.length > 0) &&
+                              html`<p class="muted">No changes in /workspace.</p>`
+                            : html`<div class="gondolin-review">
                                   <p class="muted">
                                       ${data.files.length} file(s) changed (+${data.totalAdded} /
                                       -${data.totalRemoved})
@@ -334,9 +338,7 @@ export default function setup(pocket) {
                                       html`<form class="gondolin-form" onSubmit=${handleApply}>
                                           <h4>Apply to a new local git branch</h4>
                                           <p class="muted">
-                                              Applies with hooks and filters disabled inside a
-                                              temporary worktree. Your active checkout is never
-                                              modified.
+                                              ${"Applies to a new branch with git hooks disabled; your active checkout is untouched."}
                                           </p>
                                           <label>
                                               Target repository
@@ -366,6 +368,12 @@ export default function setup(pocket) {
                                                   onInput=${(e) => setCommitMessage(e.currentTarget.value)}
                                               />
                                           </label>
+                                          ${
+                                              applyError &&
+                                              html`<p class="gondolin-error" role="alert">
+                                                  ${applyError}
+                                              </p>`
+                                          }
                                           <button
                                               type="submit"
                                               class="gondolin-btn gondolin-primary"
@@ -402,7 +410,12 @@ export default function setup(pocket) {
         const [settingUp, setSettingUp] = useState(false);
         const [rowBusy, setRowBusy] = useState(null);
         const [error, setError] = useState("");
+        const [createError, setCreateError] = useState("");
+        const [rowError, setRowError] = useState(null);
         const [confirming, setConfirming] = useState(null);
+        const keepRef = useRef(null);
+
+        useEffect(() => keepRef.current?.focus(), [confirming]);
 
         useEffect(() => {
             if (data === null || initialized || touchedSource) {
@@ -452,7 +465,7 @@ export default function setup(pocket) {
         async function createSandbox(event) {
             event.preventDefault();
             setBusy(true);
-            setError("");
+            setCreateError("");
 
             try {
                 const res = await pocket.api("sandboxes", {
@@ -471,7 +484,7 @@ export default function setup(pocket) {
                     pocket.openConversation(res.conversationId);
                 }
             } catch (err) {
-                setError(err.message);
+                setCreateError(err.message);
             } finally {
                 setBusy(false);
             }
@@ -483,7 +496,7 @@ export default function setup(pocket) {
             }
 
             setRowBusy({ id, kind });
-            setError("");
+            setRowError(null);
 
             try {
                 await pocket.api(
@@ -494,7 +507,7 @@ export default function setup(pocket) {
                 await refresh();
                 setConfirming((was) => (was?.id === id ? null : was));
             } catch (err) {
-                setError(err.message);
+                setRowError({ id, text: err.message });
             } finally {
                 setRowBusy((was) => (was?.id === id ? null : was));
             }
@@ -510,8 +523,7 @@ export default function setup(pocket) {
 
         return html`<div class="gondolin-sheet">
             <p class="muted">
-                Run sessions inside isolated Gondolin micro-VMs. Host files, host browser, and host
-                credentials stay unreachable; changes are exported via reviewable patches.
+                ${"Isolated micro-VMs with no access to host files, browser, or credentials. Export changes as patches."}
             </p>
             ${error && html`<p class="gondolin-error">${error}</p>`}
 
@@ -544,7 +556,7 @@ export default function setup(pocket) {
                 }
             </section>
 
-            <section class="gondolin-section">
+            <section class="gondolin-section gondolin-create">
                 <h4>New sandboxed session</h4>
                 <form class="gondolin-form" onSubmit=${createSandbox}>
                     <label>
@@ -611,7 +623,7 @@ export default function setup(pocket) {
                                 </div>`
                             }
                             <label>
-                                Local folder path (copied one-way, never mounted RW)
+                                Local folder path (copied one-way)
                                 <input
                                     type="text"
                                     required
@@ -657,6 +669,7 @@ export default function setup(pocket) {
                             <option value="open">Open internet (no localhost/LAN)</option>
                         </select>
                     </label>
+                    ${createError && html`<p class="gondolin-error" role="alert">${createError}</p>`}
                     <button
                         type="submit"
                         class="gondolin-btn gondolin-primary"
@@ -705,6 +718,15 @@ export default function setup(pocket) {
                                                             </span>
                                                             <button
                                                                 type="button"
+                                                                class="gondolin-btn"
+                                                                ref=${keepRef}
+                                                                disabled=${isRowBusy}
+                                                                onClick=${() => setConfirming(null)}
+                                                            >
+                                                                Keep
+                                                            </button>
+                                                            <button
+                                                                type="button"
                                                                 class="gondolin-btn gondolin-btn-danger"
                                                                 disabled=${isRowBusy}
                                                                 onClick=${() =>
@@ -729,17 +751,9 @@ export default function setup(pocket) {
                                                                           ? "Deleting…"
                                                                           : confirming.kind ===
                                                                               "reset"
-                                                                            ? "Confirm reset"
-                                                                            : "Confirm delete"
+                                                                            ? "Reset"
+                                                                            : "Delete"
                                                                 }
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                class="gondolin-btn"
-                                                                disabled=${isRowBusy}
-                                                                onClick=${() => setConfirming(null)}
-                                                            >
-                                                                Cancel
                                                             </button>`
                                                       : html`${
                                                                 data?.conversationBySandbox?.[
@@ -815,6 +829,12 @@ export default function setup(pocket) {
                                               }
                                           </div>
                                       </div>
+                                      ${
+                                          rowError?.id === sb.id &&
+                                          html`<p class="gondolin-error" role="alert">
+                                              ${rowError.text}
+                                          </p>`
+                                      }
                                   </li>`;
                               })}
                           </ul>`
@@ -849,11 +869,13 @@ export default function setup(pocket) {
         title: "Sandbox (Gondolin)",
         component: MainSheet,
         wide: true,
+        size: "wide",
     });
     pocket.sheet({
         id: "diff",
         title: "Sandbox diff & export",
         component: DiffSheet,
         wide: true,
+        size: "wide",
     });
 }

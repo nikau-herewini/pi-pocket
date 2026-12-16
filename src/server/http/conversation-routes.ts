@@ -5,6 +5,7 @@ import { basename, extname } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import { artifactDownload } from "../artifact-download.ts";
 import { readState, writeState } from "../artifact-state.ts";
 import { deleteArtifact } from "../artifacts.ts";
 import { outcome } from "../background.ts";
@@ -390,6 +391,18 @@ export async function conversationRoutes(
         return json(response, 200, { ok: true });
     }
 
+    if (third === "worktree-preview" && fourth === undefined && method === "GET") {
+        const gone = new AbortController();
+
+        response.on("close", () => gone.abort());
+
+        return json(
+            response,
+            200,
+            await app.commands.previewConversationWorktree(id, user, gone.signal),
+        );
+    }
+
     if (third === "worktree" && method === "POST") {
         const body = await readJson<{ remove?: unknown; force?: unknown }>(request);
 
@@ -610,6 +623,33 @@ export async function conversationRoutes(
         );
     }
 
+    // Downloading one artifact version locally (native file, or ZIP with bundled local assets): anyone who sees the session.
+    if (
+        third === "artifacts" &&
+        fourth !== undefined &&
+        parts[4] === "download" &&
+        parts.length === 5 &&
+        (method === "GET" || method === "HEAD")
+    ) {
+        const raw = url.searchParams.get("version");
+        const version = raw === null || raw === "latest" ? undefined : Number(raw);
+
+        if (
+            version !== undefined &&
+            (!/^[1-9][0-9]*$/.test(raw!) || !Number.isSafeInteger(version))
+        ) {
+            throw new HttpError(400, "Version must be a positive integer.");
+        }
+
+        const file = await artifactDownload(app, id, fourth, version);
+
+        return send(response, 200, file.bytes, file.contentType, {
+            "content-disposition": file.disposition,
+            "x-content-type-options": "nosniff",
+            "cache-control": "no-store",
+        });
+    }
+
     // Deleting an artifact with all its versions (`artifacts.ts`): anyone who sees the session and steers.
     if (
         third === "artifacts" &&
@@ -731,11 +771,15 @@ export async function conversationRoutes(
                 command: app.hidden.replace(item.command, id),
                 cwd: item.cwd,
                 status: item.status,
+                // A heavy task that waits for its turn among the heavy tasks of this machine.
+                queued: item.queued === true,
                 outcome: outcome(item),
                 code: item.code ?? null,
                 notify: item.notify,
                 startedAt: item.startedAt,
                 endedAt: item.endedAt ?? null,
+                // The module that started it, from its key (`antigravity:…`): the app opens that module's own view.
+                source: /^([a-z][a-z0-9-]*):/.exec(item.key ?? "")?.[1] ?? null,
             })),
         });
     }
@@ -804,6 +848,28 @@ export async function conversationRoutes(
     }
 
     if (third === "history" && method === "GET") {
+        const aroundRaw = url.searchParams.get("around");
+
+        if (aroundRaw !== null) {
+            const around = Number(aroundRaw);
+
+            if (!Number.isSafeInteger(around) || around < 1) {
+                throw new HttpError(400, "around must be a positive entry id");
+            }
+
+            const until = url.searchParams.get("until");
+
+            return json(
+                response,
+                200,
+                await app.transcripts.historyAround(
+                    id,
+                    around,
+                    until === null ? undefined : Number(until),
+                ),
+            );
+        }
+
         return json(
             response,
             200,

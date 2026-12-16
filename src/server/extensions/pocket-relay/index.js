@@ -1,4 +1,6 @@
 // Secrets never come to the browser: the form says only whether each one is set.
+import { Confirm } from "/model-confirm.js";
+
 export const pocketApi = 1;
 
 const ICON =
@@ -27,26 +29,6 @@ const MEANS = {
     stopped: "It stopped on an error, such as a wrong token. Edit it to start it again.",
     "no-connector": "The part of Pi Pocket for this kind is not loaded.",
 };
-
-function ago(at) {
-    const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
-
-    if (minutes < 1) {
-        return "just now";
-    }
-
-    if (minutes < 60) {
-        return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-    }
-
-    const hours = Math.round(minutes / 60);
-
-    if (hours < 48) {
-        return `${hours} hour${hours === 1 ? "" : "s"} ago`;
-    }
-
-    return `${Math.round(hours / 24)} days ago`;
-}
 
 const when = (at) => new Date(at).toLocaleString();
 
@@ -84,8 +66,12 @@ function startValue(field, values) {
     return value === undefined ? "" : String(value);
 }
 
+/** `pocket.formatAgo`, or the plain date in a tab opened before it (0.32.0), until that tab reloads. */
+const agoOf = (pocket, at) =>
+    typeof pocket.formatAgo === "function" ? pocket.formatAgo(at) : new Date(at).toLocaleString();
+
 export default function setup(pocket) {
-    const { html, useEffect, useRef, useState } = pocket;
+    const { html, useEffect, useState } = pocket;
 
     let data = null;
     let failure = null;
@@ -234,7 +220,7 @@ export default function setup(pocket) {
             `${status.delivered} delivered`,
             `${status.dropped} dropped`,
             `${status.pending} pending`,
-            ...(status.lastEventAt ? [`last message ${ago(status.lastEventAt)}`] : []),
+            ...(status.lastEventAt ? [`last message ${agoOf(pocket, status.lastEventAt)}`] : []),
         ].join(" · ");
 
         return html`<div class="relay-status">
@@ -250,7 +236,7 @@ export default function setup(pocket) {
                     ${
                         status.lastErrorAt &&
                         html`<div class="muted small" title=${when(status.lastErrorAt)}>
-                            ${`Last error, ${ago(status.lastErrorAt)}`}
+                            ${`Last error, ${agoOf(pocket, status.lastErrorAt)}`}
                         </div>`
                     }
                 </div>`
@@ -319,6 +305,11 @@ export default function setup(pocket) {
     function List() {
         const current = useData();
 
+        // A failed load or a lost event leaves the list old: read it again on open.
+        useEffect(() => {
+            void load();
+        }, []);
+
         if (current === null) {
             return failure
                 ? html`<${Failed} text=${failure} />`
@@ -326,28 +317,25 @@ export default function setup(pocket) {
         }
 
         const add = () => pocket.openSheet("relay-kind");
+        const again =
+            failure && html`<div class="error-box">Could not read the list again: ${failure}</div>`;
 
         if (current.connectors.length === 0) {
             return html`<div class="relay-sheet relay-empty">
-                <p>
-                    The relay brings messages from Discord, Telegram, Slack, and other services into
-                    a session. Pi reads them there, and can answer.
-                </p>
+                ${again}
+                <p>Connect Discord, Telegram, Slack, Matrix, RSS, or HTTP to a session.</p>
                 <button class="button primary" onClick=${add}>Add connector</button>
             </div>`;
         }
 
         return html`<div class="relay-sheet">
-            ${
-                failure &&
-                html`<div class="error-box">Could not read the list again: ${failure}</div>`
-            }
+            ${again}
             <ul class="relay-list">
                 ${current.connectors.map(
                     (connector) => html`<${Row} key=${connector.id} connector=${connector} />`,
                 )}
             </ul>
-            <div class="relay-buttons">
+            <div class="relay-buttons dialog-bar">
                 <button class="button primary" onClick=${add}>Add connector</button>
             </div>
         </div>`;
@@ -367,7 +355,6 @@ export default function setup(pocket) {
         }
 
         return html`<div class="relay-sheet">
-            <p class="muted small">What does the new connector connect to?</p>
             <ul class="relay-list">
                 ${current.kinds.map(
                     (kind) =>
@@ -382,7 +369,7 @@ export default function setup(pocket) {
                                     html`<span class="muted small">${kind.description}</span>`
                                 }
                                 <span class="muted small">
-                                    ${kind.reply ? "Pi can answer there." : "Pi only reads it."}
+                                    ${kind.reply ? "Read & reply" : "Read-only"}
                                 </span>
                             </button>
                         </li>`,
@@ -470,7 +457,7 @@ export default function setup(pocket) {
         </div>`;
     }
 
-    function Field({ field, value, set, onChange }) {
+    function Field({ field, value, set, onChange, wrong }) {
         const id = `relay-field-${field.name}`;
         const optional = !field.required && ["text", "textarea", "number"].includes(field.type);
         const note = field.type === "secret" && !set ? "Not set" : optional ? "(optional)" : null;
@@ -538,21 +525,22 @@ export default function setup(pocket) {
             />`;
         }
 
-        return html`<div class="relay-field">${label}${control}${about}</div>`;
+        return html`<div class="relay-field">${label}${control}${wrong}${about}</div>`;
     }
 
     function problem(form, kind, connector) {
         const name = form.name.trim();
 
         if (name === "" || [...name].length > LIMITS.name) {
-            return `A name is 1 to ${LIMITS.name} characters.`;
+            return { at: "relay-name", text: `A name is 1 to ${LIMITS.name} characters.` };
         }
 
         if (form.target === "") {
-            return "Choose the session that gets the messages.";
+            return { at: "relay-target", text: "Choose the session that gets the messages." };
         }
 
         for (const field of kind.fields) {
+            const at = `relay-field-${field.name}`;
             const value = form.values[field.name];
 
             if (field.type === "secret") {
@@ -562,12 +550,12 @@ export default function setup(pocket) {
                         : value.mode === "keep" && connector?.secrets[field.name] === true;
 
                 if (field.required && !has) {
-                    return `Fill in ${field.label}.`;
+                    return { at, text: `Fill in ${field.label}.` };
                 }
             } else if (field.type === "number") {
                 if (value.trim() === "") {
                     if (field.required) {
-                        return `Fill in ${field.label}.`;
+                        return { at, text: `Fill in ${field.label}.` };
                     }
                 } else {
                     const number = Number(value);
@@ -575,39 +563,49 @@ export default function setup(pocket) {
                     const high = field.max ?? Infinity;
 
                     if (!Number.isFinite(number) || number < low || number > high) {
-                        return Number.isFinite(low) && Number.isFinite(high)
-                            ? `${field.label} is a number from ${low} to ${high}.`
-                            : `${field.label} is a number.`;
+                        return {
+                            at,
+                            text:
+                                Number.isFinite(low) && Number.isFinite(high)
+                                    ? `${field.label} is a number from ${low} to ${high}.`
+                                    : `${field.label} is a number.`,
+                        };
                     }
                 }
             } else if (field.type !== "boolean" && field.required && value.trim() === "") {
-                return `Fill in ${field.label}.`;
+                return { at, text: `Fill in ${field.label}.` };
             }
         }
 
         if ([...form.instructions].length > LIMITS.instructions) {
-            return `Instructions are ${LIMITS.instructions} characters at most.`;
+            return {
+                at: "relay-instructions",
+                text: `Instructions are ${LIMITS.instructions} characters at most.`,
+            };
         }
 
         const owners = idsOf(form.owners);
 
         if (owners.length > LIMITS.owners) {
-            return `List ${LIMITS.owners} owner IDs at most.`;
+            return { at: "relay-owners", text: `List ${LIMITS.owners} owner IDs at most.` };
         }
 
         if (owners.some((each) => [...each].length > LIMITS.owner)) {
-            return `An owner ID is ${LIMITS.owner} characters at most.`;
+            return {
+                at: "relay-owners",
+                text: `An owner ID is ${LIMITS.owner} characters at most.`,
+            };
         }
 
-        for (const [key, label] of [
-            ["perHour", "The limit per hour"],
-            ["perAuthor", "The limit per author"],
+        for (const [key, label, at] of [
+            ["perHour", "The limit per hour", "relay-per-hour"],
+            ["perAuthor", "The limit per author", "relay-author"],
         ]) {
             const number = Number(form[key]);
             const [low, high] = LIMITS[key];
 
             if (!Number.isInteger(number) || number < low || number > high) {
-                return `${label} is a whole number from ${low} to ${high}.`;
+                return { at, text: `${label} is a whole number from ${low} to ${high}.` };
             }
         }
 
@@ -680,25 +678,90 @@ export default function setup(pocket) {
         };
     }
 
+    async function removeConnector(connector) {
+        await pocket.api(`connectors/${encodeURIComponent(connector.id)}`, undefined, {
+            method: "DELETE",
+        });
+        drop(connector.id);
+        pocket.openSheet("relay");
+    }
+
+    const askRemove = (connector, onNo, onYes) =>
+        html`<${Confirm}
+            title=${`Remove ${connector.name}?`}
+            text="Its messages stop. This cannot be undone."
+            yes="Remove"
+            onNo=${onNo}
+            onYes=${onYes}
+        />`;
+
+    function NotLoaded({ connector, name }) {
+        const [removing, setRemoving] = useState(false);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState(null);
+
+        const remove = async () => {
+            setRemoving(false);
+            setBusy(true);
+            setError(null);
+
+            try {
+                await removeConnector(connector);
+            } catch (failed) {
+                setError(failed.message);
+                setBusy(false);
+            }
+        };
+
+        return html`<div class="relay-sheet">
+            <p class="muted">${`${name} is not loaded.`}</p>
+            ${connector && html`<${Status} connector=${connector} />`}
+            ${error && html`<div class="error-box">${error}</div>`}
+            <div class="relay-buttons">
+                ${
+                    connector &&
+                    html`<button
+                        class="button ghost relay-remove"
+                        type="button"
+                        disabled=${busy}
+                        aria-expanded=${removing}
+                        onClick=${() => setRemoving(!removing)}
+                    >
+                        Remove
+                    </button>`
+                }
+                <button class="button" type="button" onClick=${() => pocket.openSheet("relay")}>
+                    Back to the list
+                </button>
+            </div>
+            ${removing && askRemove(connector, () => setRemoving(false), remove)}
+        </div>`;
+    }
+
     function Form({ kind, connector, sessions }) {
         const [form, setForm] = useState(() => startForm(kind, connector, sessions));
         const [error, setError] = useState(null);
+        const [invalid, setInvalid] = useState(null);
         const [saving, setSaving] = useState(false);
         const [removing, setRemoving] = useState(false);
-        const keepRef = useRef(null);
 
-        useEffect(() => {
-            if (removing) {
-                keepRef.current?.focus();
-            }
-        }, [removing]);
+        const set = (key, value) => {
+            setInvalid(null);
+            setForm((before) => ({ ...before, [key]: value }));
+        };
 
-        const set = (key, value) => setForm((before) => ({ ...before, [key]: value }));
-        const setValue = (name, value) =>
+        const setValue = (name, value) => {
+            setInvalid(null);
             setForm((before) => ({ ...before, values: { ...before.values, [name]: value } }));
+        };
+
         const choices = sessions.filter(
             (each) => !each.archived || String(each.id) === String(connector?.target),
         );
+
+        const note = (at) =>
+            invalid?.at === at &&
+            html`<div class="relay-invalid" role="alert">${invalid.text}</div>`;
 
         const save = async (event) => {
             event.preventDefault();
@@ -706,11 +769,14 @@ export default function setup(pocket) {
             const wrong = problem(form, kind, connector);
 
             if (wrong) {
-                setError(wrong);
+                setInvalid(wrong);
+                setError(null);
+                document.getElementById(wrong.at)?.focus();
 
                 return;
             }
 
+            setInvalid(null);
             setSaving(true);
             setError(null);
 
@@ -731,19 +797,15 @@ export default function setup(pocket) {
         };
 
         const remove = async () => {
+            setRemoving(false);
             setSaving(true);
             setError(null);
 
             try {
-                await pocket.api(`connectors/${encodeURIComponent(connector.id)}`, undefined, {
-                    method: "DELETE",
-                });
-                drop(connector.id);
-                pocket.openSheet("relay");
+                await removeConnector(connector);
             } catch (failed) {
                 setError(failed.message);
                 setSaving(false);
-                setRemoving(false);
             }
         };
 
@@ -755,11 +817,6 @@ export default function setup(pocket) {
                     <${Status} connector=${connector} />
                 </div>`
             }
-            ${
-                !connector &&
-                kind.description &&
-                html`<p class="muted small">${kind.description}</p>`
-            }
             <div class="relay-field">
                 <label class="relay-label" for="relay-name">Name</label>
                 <input
@@ -769,6 +826,7 @@ export default function setup(pocket) {
                     value=${form.name}
                     onInput=${(event) => set("name", event.currentTarget.value)}
                 />
+                ${note("relay-name")}
             </div>
             <div class="relay-field">
                 <label class="relay-label" for="relay-target">Session</label>
@@ -795,7 +853,7 @@ export default function setup(pocket) {
                             </option>`,
                     )}
                 </select>
-                <div class="muted small">Messages go to this session, and Pi reads them there.</div>
+                ${note("relay-target")}
             </div>
             ${kind.fields.map(
                 (field) =>
@@ -805,6 +863,7 @@ export default function setup(pocket) {
                         value=${form.values[field.name]}
                         set=${connector?.secrets[field.name] === true}
                         onChange=${(value) => setValue(field.name, value)}
+                        wrong=${note(`relay-field-${field.name}`)}
                     />`,
             )}
             <div class="relay-field">
@@ -819,6 +878,7 @@ export default function setup(pocket) {
                     value=${form.instructions}
                     onInput=${(event) => set("instructions", event.currentTarget.value)}
                 ></textarea>
+                ${note("relay-instructions")}
             </div>
             <div class="relay-field">
                 <label class="relay-label" for="relay-owners">
@@ -832,9 +892,8 @@ export default function setup(pocket) {
                     value=${form.owners}
                     onInput=${(event) => set("owners", event.currentTarget.value)}
                 ></textarea>
-                <div class="muted small">
-                    Only authenticated account IDs match. HTTP and RSS have none.
-                </div>
+                ${note("relay-owners")}
+                <div class="muted small">Only authenticated account IDs match (not HTTP/RSS).</div>
             </div>
             ${
                 kind.mentions &&
@@ -859,6 +918,7 @@ export default function setup(pocket) {
                         value=${form.perHour}
                         onInput=${(event) => set("perHour", event.currentTarget.value)}
                     />
+                    ${note("relay-per-hour")}
                 </div>
                 ${
                     (kind.authorLimit === true ||
@@ -875,6 +935,7 @@ export default function setup(pocket) {
                             value=${form.perAuthor}
                             onInput=${(event) => set("perAuthor", event.currentTarget.value)}
                         />
+                        ${note("relay-author")}
                     </div>`
                 }
             </div>
@@ -888,70 +949,27 @@ export default function setup(pocket) {
                 />
             </div>
             ${error && html`<div class="error-box">${error}</div>`}
-            ${
-                removing
-                    ? html`<div
-                          class="relay-confirm"
-                          role="alertdialog"
-                          aria-label=${`Remove ${connector.name}?`}
-                          onKeyDown=${(event) => {
-                              if (
-                                  event.key === "Escape" &&
-                                  !event.isComposing &&
-                                  event.keyCode !== 229
-                              ) {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  setRemoving(false);
-                              }
-                          }}
-                      >
-                          <p>${`Remove ${connector.name}? Its messages stop.`}</p>
-                          <p class="muted small">This cannot be undone.</p>
-                          <div class="relay-buttons">
-                              <button
-                                  class="button"
-                                  type="button"
-                                  ref=${keepRef}
-                                  disabled=${saving}
-                                  onClick=${() => setRemoving(false)}
-                              >
-                                  Keep it
-                              </button>
-                              <button
-                                  class="button relay-danger"
-                                  type="button"
-                                  disabled=${saving}
-                                  onClick=${remove}
-                              >
-                                  ${saving ? "Removing…" : "Remove"}
-                              </button>
-                          </div>
-                      </div>`
-                    : html`<div class="relay-buttons">
-                          ${
-                              connector &&
-                              html`<button
-                                  class="button ghost relay-remove"
-                                  type="button"
-                                  disabled=${saving}
-                                  onClick=${() => setRemoving(true)}
-                              >
-                                  Remove
-                              </button>`
-                          }
-                          <button
-                              class="button"
-                              type="button"
-                              onClick=${() => pocket.openSheet("relay")}
-                          >
-                              Cancel
-                          </button>
-                          <button class="button primary" type="submit" disabled=${saving}>
-                              ${saving ? "Saving…" : "Save"}
-                          </button>
-                      </div>`
-            }
+            <div class="relay-buttons dialog-bar">
+                ${
+                    connector &&
+                    html`<button
+                        class="button ghost relay-remove"
+                        type="button"
+                        disabled=${saving}
+                        aria-expanded=${removing}
+                        onClick=${() => setRemoving(!removing)}
+                    >
+                        Remove
+                    </button>`
+                }
+                <button class="button" type="button" onClick=${() => pocket.openSheet("relay")}>
+                    Cancel
+                </button>
+                <button class="button primary" type="submit" disabled=${saving}>
+                    ${saving ? "Saving…" : "Save"}
+                </button>
+            </div>
+            ${removing && askRemove(connector, () => setRemoving(false), remove)}
         </form>`;
     }
 
@@ -981,11 +999,11 @@ export default function setup(pocket) {
         const kind = kindOf(connector?.kind ?? kindName);
 
         if (!kind) {
-            return html`<div class="relay-sheet">
-                <p class="muted">${`${connector?.kind ?? kindName} is not loaded.`}</p>
-                <p class="muted small">This form cannot show its fields until it is.</p>
-                ${connector && html`<${Status} connector=${connector} />`}
-            </div>`;
+            return html`<${NotLoaded}
+                key=${connector?.id ?? kindName}
+                connector=${connector}
+                name=${connector?.kind ?? kindName}
+            />`;
         }
 
         return html`<${Form}
@@ -997,8 +1015,8 @@ export default function setup(pocket) {
     }
 
     pocket.style("style.css");
-    pocket.sheet({ id: "relay", title: "Relay", component: List });
-    pocket.sheet({ id: "relay-kind", title: "Add connector", component: Kinds });
-    pocket.sheet({ id: "relay-add", title: "New connector", component: FormSheet });
-    pocket.sheet({ id: "relay-edit", title: "Edit connector", component: FormSheet });
+    pocket.sheet({ id: "relay", title: "Relay", component: List, size: "list" });
+    pocket.sheet({ id: "relay-kind", title: "Add connector", component: Kinds, size: "form" });
+    pocket.sheet({ id: "relay-add", title: "New connector", component: FormSheet, size: "list" });
+    pocket.sheet({ id: "relay-edit", title: "Edit connector", component: FormSheet, size: "list" });
 }

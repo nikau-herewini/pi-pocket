@@ -29,11 +29,12 @@ import {
 } from "@earendil-works/pi-durable";
 import type { PocketApp } from "./app.ts";
 import { addActivity } from "./collab.ts";
-import { ChatDoc, type ChatMessage, type Schedule, ScheduleDoc } from "./docs.ts";
+import { ChatDoc, type ChatMessage, type Schedule, ScheduleDoc, SessionsDoc } from "./docs.ts";
 import { describe, HttpError } from "./errors.ts";
 import { FROM_PREFIX } from "./entry-format.ts";
 import { snippet } from "./projection.ts";
 import { ownRequest, requestFor } from "./requests.ts";
+import { afterStops } from "./resend.ts";
 import { checkMoment, nextRepeat, outsideWindow, parseWhen, type Repeat } from "./when.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -328,6 +329,24 @@ export class Schedules {
 
         // Sent in the commit that reads the schedule again, so an edit or cancel either comes first, and nothing goes
         // out, or after, and the message went out as it was. The request id makes a run again after a crash send once.
+        // A Stop under way would withdraw a message that goes in now, and a one-shot would be gone: it waits for the
+        // Stop, and then reads the schedule again.
+        await afterStops(
+            () => this.#sendNow(id, requestId, conversation, runtime, context),
+            context,
+        );
+    }
+
+    /** The commit that sends a schedule's message, or finds why it may not go now. */
+    async #sendNow(
+        id: string,
+        requestId: string,
+        conversation: NonNullable<Awaited<ReturnType<Runtime["conversation"]>>>,
+        runtime: Runtime,
+        context: Context,
+    ): Promise<void> {
+        const conversationId = runtime.conversationId;
+
         await runtime.commit(async (tx) => {
             const doc = await tx.doc(ScheduleDoc, conversationId);
             const item = doc.items[id];
@@ -337,6 +356,13 @@ export class Schedules {
             }
 
             if (item.paused !== undefined) {
+                return { status: "running", checkpoint: { phase: "wait" } };
+            }
+
+            // Asked again here: PiP can be turned off while this sending waited for a Stop or a compaction.
+            if (this.#waitsForPip(conversationId)) {
+                item.next = runtime.now() + this.holdMs;
+
                 return { status: "running", checkpoint: { phase: "wait" } };
             }
 
@@ -353,12 +379,57 @@ export class Schedules {
                     return { status: "running", checkpoint: { phase: "wait" } };
                 }
 
+                const root = this.#app.rootOf(conversationId);
+                const sessions = await tx.doc(SessionsDoc);
+                const meta = sessions.items[String(root)];
+
+                if (meta?.worktreeReleased !== undefined) {
+                    const userId = item.by ?? item.requestedBy;
+                    const who = (userId === undefined
+                        ? undefined
+                        : this.#app.config.userById(userId)) ?? {
+                        id: "pi",
+                        name: "Pi",
+                    };
+
+                    delete doc.items[id];
+                    addActivity(
+                        await tx.doc(ChatDoc, conversationId),
+                        who,
+                        `scheduled “${snippet(item.text, 60)}”, which was cancelled: the worker's worktree was released after completion.`,
+                        runtime.now(),
+                    );
+
+                    return finished;
+                }
+
+                if (meta?.worktreeReleaseHandoff !== undefined) {
+                    delete meta.worktreeReleaseHandoff;
+                }
+
+                this.#app.sessionCleanup.autoWorktreeCleanup.cancelCompletionRelease(
+                    conversationId,
+                );
+                await this.#app.commands.gate(tx, conversationId);
                 await conversation.admit(tx, {
                     type: "input",
                     content: item.content,
                     whenBusy: "followUp",
                     requestId,
                 });
+                doc.delivered = true;
+            } else if (refusal.transient && item.every !== undefined) {
+                // A repeating schedule survives a transient spend limit: skip this occurrence and keep waiting.
+                item.skipped = (item.skipped ?? 0) + 1;
+                item.next = nextRepeat(item.every, runtime.now(), item.zone);
+                addActivity(
+                    await tx.doc(ChatDoc, conversationId),
+                    refusal.who,
+                    `scheduled “${snippet(item.text, 60)}”, which was skipped: ${refusal.why}.`,
+                    runtime.now(),
+                );
+
+                return { status: "running", checkpoint: { phase: "wait" } };
             } else {
                 delete doc.items[id];
                 addActivity(
@@ -618,7 +689,7 @@ export class Schedules {
     #stopped(
         conversationId: ConversationId,
         schedule: Schedule,
-    ): { who: { id: string; name: string }; why: string } | undefined {
+    ): { who: { id: string; name: string }; why: string; transient?: true } | undefined {
         const app = this.#app;
         const pi = { id: "pi", name: "Pi" };
         const userId = schedule.by ?? schedule.requestedBy;
@@ -642,9 +713,16 @@ export class Schedules {
             };
         }
 
+        if (app.releasedWorktreeMessage(conversationId) !== undefined) {
+            return {
+                who,
+                why: "the worker's worktree was released after completion",
+            };
+        }
+
         const why = app.spend.heldBack(conversationId, userId);
 
-        return why === undefined ? undefined : { who, why };
+        return why === undefined ? undefined : { who, why, transient: true };
     }
 
     /** Why a schedule would not go out now, were it its time: a spend limit, or nobody left to steer. */
@@ -658,7 +736,12 @@ export class Schedules {
     }
 
     /** Set up a message to Pi. Throws an HttpError a person can act on when the time or the message will not do. */
-    async add(conversationId: ConversationId, request: ScheduleRequest): Promise<Schedule> {
+    async add(
+        conversationId: ConversationId,
+        request: ScheduleRequest,
+        // A tool call's own: stopped, it saves no schedule.
+        callContext: Context = context,
+    ): Promise<Schedule> {
         const app = this.#app;
 
         if (!this.running) {
@@ -669,6 +752,8 @@ export class Schedules {
         if (app.sessionMeta(conversationId) === undefined) {
             throw new HttpError(400, "Only sessions can have scheduled messages.");
         }
+
+        app.requireWorktreeNotReleased(conversationId);
 
         const limits = this.limits;
         const zone = request.zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -767,7 +852,7 @@ export class Schedules {
             doc.items[id] = schedule;
 
             return schedule;
-        }, context);
+        }, callContext);
     }
 
     /**
@@ -999,5 +1084,16 @@ export class Schedules {
         );
 
         return items.sort((a, b) => a.next - b.next);
+    }
+
+    /**
+     * Whether `[scheduled]` guidance is relevant to `conversationId`: O(1) scoped check of `ScheduleDoc`
+     * for active schedules or a prior scheduled delivery (preserving one-shot delivery across restarts
+     * without scanning conversation history on every prompt render).
+     */
+    async relevant(conversationId: ConversationId): Promise<boolean> {
+        const doc = await this.#app.harness.snapshot(ScheduleDoc, conversationId, context);
+
+        return doc !== undefined && (doc.delivered === true || Object.keys(doc.items).length > 0);
     }
 }

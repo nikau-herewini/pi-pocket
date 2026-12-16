@@ -1,5 +1,6 @@
 // Session tags' browser module: each session's tags as chips on its row, as words for the session search and the
-// launcher, a filter beside the search, and sheets to edit tags (Edit tags on a held row, or for selected sessions).
+// launcher, a filter beside the search, and sheets to edit tags (Edit tags on a held row, for selected sessions, or in
+// the open session's top bar).
 // It uses only `pocket`. Tags are shared; the filter is this tab's own.
 export const pocketApi = 2;
 
@@ -110,11 +111,19 @@ export default function setup(pocket) {
                   return [...chosen].every((name) => own.includes(name));
               };
 
+    const titleOf = () => {
+        const names = [...chosen];
+
+        return names.length === 0
+            ? "Filter by tag"
+            : `${names.length === 1 ? "Tag" : "Tags"}: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""}`;
+    };
+
     const chips = pocket.sessionChips({ id: "tags", chips: chipsOf() });
     const words = pocket.sessionSearch({ id: "tags", words: wordsOf() });
     const filter = pocket.sessionFilter({
         id: "filter",
-        title: "Filter by tag",
+        title: titleOf(),
         iconPath: FILTER_PATH,
         sheet: "filter",
         badge: chosen.size,
@@ -130,7 +139,7 @@ export default function setup(pocket) {
     function changed() {
         chips.update({ chips: chipsOf() });
         words.update({ words: wordsOf() });
-        filter.update({ match: matchOf(), badge: chosen.size });
+        filter.update({ match: matchOf(), badge: chosen.size, title: titleOf() });
 
         for (const listener of [...listeners]) {
             listener();
@@ -268,11 +277,11 @@ export default function setup(pocket) {
             <p class="muted small">
                 ${
                     chosen.size === 0
-                        ? "Choose tags to show only the sessions that have all of them."
+                        ? "Matches sessions with all selected tags."
                         : `Showing sessions tagged ${[...chosen].join(" and ")}.`
                 }
             </p>
-            <div class="tags-buttons">
+            <div class="tags-buttons dialog-bar">
                 ${
                     chosen.size > 0 &&
                     html`<button class="button" onClick=${() => setChosen(new Set())}>
@@ -394,8 +403,7 @@ export default function setup(pocket) {
             ${
                 ids.length > 1 &&
                 html`<p class="muted small">
-                    ${ids.length} sessions. Tags you add go on all of them; tags you take off come
-                    off all of them.
+                    Changes apply to all ${ids.length} selected sessions.
                 </p>`
             }
             <div class="tags-chips" aria-label="Tags">
@@ -462,7 +470,7 @@ export default function setup(pocket) {
                 html`<p class="muted small">A session can have ${MAX_TAGS} tags at most.</p>`
             }
             ${error && html`<div class="error-box">${error}</div>`}
-            <div class="tags-buttons">
+            <div class="tags-buttons dialog-bar">
                 <button class="button" onClick=${close}>Cancel</button>
                 <button
                     class="button primary"
@@ -476,7 +484,7 @@ export default function setup(pocket) {
     }
 
     pocket.style("style.css");
-    pocket.sheet({ id: "filter", title: "Filter by tag", component: FilterSheet });
+    pocket.sheet({ id: "filter", title: "Filter by tag", component: FilterSheet, size: "form" });
     pocket.launcher({
         id: "filter",
         label: "Filter sessions by tag",
@@ -486,26 +494,44 @@ export default function setup(pocket) {
     });
 
     // Viewers see tags, and filter by them; people who steer edit them (the app shows the action to them alone).
-    pocket.sheet({ id: "edit", title: "Edit tags", component: EditSheet });
+    pocket.sheet({ id: "edit", title: "Edit tags", component: EditSheet, size: "form" });
     pocket.sessionAction({ id: "edit", label: "Edit tags", iconPath: TAG_PATH, sheet: "edit" });
 
     if (pocket.me()?.role !== "viewer") {
-        pocket.launcher({
+        const editOpen = () => {
+            const id = pocket.conversationId();
+
+            if (id === null) {
+                pocket.notify("info", "Open a session first, or select sessions in the list.");
+
+                return;
+            }
+
+            pocket.openSheet("edit", { sessions: [id] });
+        };
+
+        const editSpec = {
             id: "edit",
             label: "Edit this session's tags",
             iconPath: TAG_PATH,
             keywords: ["tags", "labels"],
-            run: () => {
-                const id = pocket.conversationId();
+            run: editOpen,
+        };
 
-                if (id === null) {
-                    pocket.notify("info", "Open a session first, or select sessions in the list.");
+        let editItem = null;
 
-                    return;
-                }
-
-                pocket.openSheet("edit", { sessions: [id] });
-            },
+        pocket.onConversation((id) => {
+            if (id === null) {
+                editItem?.remove();
+                editItem = null;
+            } else {
+                editItem ??= pocket.launcher(editSpec);
+            }
         });
+
+        // The open session's top bar has it too. An app older than 0.19.0 has no top bar for modules.
+        if (typeof pocket.topbar === "function") {
+            pocket.topbar({ id: "edit", title: "Edit tags", iconPath: TAG_PATH, run: editOpen });
+        }
     }
 }

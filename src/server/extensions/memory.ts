@@ -104,15 +104,14 @@ export default function createMemory(host: PocketHost, web?: ExtensionWeb) {
                 name: "suggestLessons",
                 label: "Suggest lessons",
                 description:
-                    "A classifier reads each message; one that states a standing rule, preference, or correction gets a note telling Pi to consider the memory tool's add (the owner approves lessons). Sends every message (6,000 characters) and its sender to the classifier's provider. Off by default.",
+                    "Suggests saving standing rules or preferences (owner still approves). Sends every message (up to 6,000 chars) and sender to the classifier provider.",
                 type: "boolean",
                 default: false,
             },
             {
                 name: "classifyModel",
                 label: "Classify model",
-                description:
-                    "Optional own classifier, provider/modelId. Empty: the one chosen in Providers. With neither, nothing is suggested.",
+                description: "provider/modelId. Empty uses the Providers classifier.",
                 type: "text",
                 default: "",
             },
@@ -123,6 +122,12 @@ export default function createMemory(host: PocketHost, web?: ExtensionWeb) {
         if (typeof host.annotateTurns === "function" && typeof host.classify === "function") {
             const stop = host.annotateTurns("memory-suggest", async (turn) => {
                 if (web.setting("suggestLessons") !== true) {
+                    return undefined;
+                }
+
+                // Messages delivered for the person through PiP, linked sessions, watches, or
+                // webhooks are task briefs or notifications, not the owner stating a standing rule.
+                if (turn.via !== undefined) {
                     return undefined;
                 }
 
@@ -211,6 +216,9 @@ export default function createMemory(host: PocketHost, web?: ExtensionWeb) {
                 );
             }
 
+            // Each change below commits outside this call's context: a stopped call changes nothing.
+            context.abortSignal?.throwIfAborted();
+
             if (args.action === "add") {
                 if (args.text === undefined) {
                     throw new Error("add needs text.");
@@ -233,6 +241,7 @@ export default function createMemory(host: PocketHost, web?: ExtensionWeb) {
                     text: args.text,
                     scope,
                     key: `${api.taskId}:${api.callId}`,
+                    context,
                 });
 
                 return reply(
@@ -253,6 +262,9 @@ export default function createMemory(host: PocketHost, web?: ExtensionWeb) {
                         writer,
                         args.id,
                         "remove",
+                        undefined,
+                        false,
+                        context,
                     );
 
                     return gone.proposal?.forget === true
@@ -275,9 +287,16 @@ export default function createMemory(host: PocketHost, web?: ExtensionWeb) {
                 throw new Error("update needs text.");
             }
 
-            const lesson = await memory.change(api.conversationId, cwd, writer, args.id, {
-                text: args.text,
-            });
+            const lesson = await memory.change(
+                api.conversationId,
+                cwd,
+                writer,
+                args.id,
+                { text: args.text },
+                undefined,
+                false,
+                context,
+            );
 
             // Someone else's proposal may still wait: "proposed" only when it is this text.
             return reply(

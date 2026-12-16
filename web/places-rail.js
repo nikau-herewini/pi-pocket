@@ -4,9 +4,10 @@ import { useChanges } from "./diff.js";
 import { extensionRailItems } from "./extension-ui.js";
 import { filesAvailable } from "./files-panel.js";
 import { PeeksRailButton } from "./peeks.js";
-import { PipRailButton } from "./pip.js";
-import { prefetchRunning } from "./running-board.js";
-import { subagentTotals, toggleBoard } from "./sessions.js";
+import { pipAvailable, PipRailButton } from "./pip.js";
+import { PinButton } from "./rail-pins.js";
+import { prefetchRunning } from "./running-fetch.js";
+import { subagentTotals, toggleBoard, workCounts, workWords } from "./sessions.js";
 import { menuGroup, menuRow, MenuFrame } from "./sheets/menu.js";
 import { slotItems } from "./slots.js";
 import { closeSheet, collab, openSheet, signOut, store } from "./store.js";
@@ -25,9 +26,37 @@ const sheetRow = (label, icon, type, hint) =>
 const menuSection = (label, icon, section) =>
     menuRow(label, () => openSheet({ type: "menu", section }), { icon, next: true });
 
+const PIN_ROW = "pinnable-row";
+
+const pinnable = (id, label, row, onPointerDown = undefined) => html`<div
+    key=${id}
+    class=${PIN_ROW}
+    onPointerDown=${onPointerDown}
+>
+    ${row}
+    <${PinButton} id=${id} label=${label} />
+</div>`;
+
+function group(title, rows) {
+    return menuGroup(
+        title,
+        [rows]
+            .flat(Infinity)
+            .filter(Boolean)
+            .map((row) =>
+                row.props?.class === PIN_ROW
+                    ? row
+                    : html`<div key=${row.key} class=${PIN_ROW}>
+                          ${row}
+                          <span class="rail-pin-spacer" aria-hidden="true"></span>
+                      </div>`,
+            ),
+    );
+}
+
 function Activity() {
     const { sessions, board } = store.state;
-    const busy = sessions.filter((session) => session.busy || session.background > 0).length;
+    const work = workWords(workCounts(sessions));
     const agents = subagentTotals(sessions);
     const failed = agents.failed - agents.dealt;
     const summary = [
@@ -44,25 +73,30 @@ function Activity() {
     };
 
     return [
-        menuGroup("Across sessions", [
-            html`<div
-                onPointerDown=${() => board !== "running" && prefetchRunning().catch(() => undefined)}
-            >
-                ${menuRow("Running now", () => select("running"), {
+        group("Across sessions", [
+            pinnable(
+                "core:running",
+                "Running now",
+                menuRow("Running now", () => select("running"), {
                     icon: "pulse",
-                    hint: busy ? `${busy} ${busy === 1 ? "session" : "sessions"} at work` : null,
+                    hint: work || null,
                     next: true,
-                })}
-            </div>`,
-            menuRow("Subagents", () => select("subagents"), {
-                icon: "fork",
-                hint: summary,
-                next: true,
-            }),
+                }),
+                () => board !== "running" && prefetchRunning().catch(() => undefined),
+            ),
+            pinnable(
+                "core:subagents",
+                "Subagents",
+                menuRow("Subagents", () => select("subagents"), {
+                    icon: "fork",
+                    hint: summary,
+                    next: true,
+                }),
+            ),
         ]),
         sessionShown() &&
-            menuGroup("This session", [
-                sheetRow("Background", "terminal", "background", "Job status and command output"),
+            group("This session", [
+                sheetRow("Background", "terminal", "background"),
                 schedulesAvailable() && sheetRow("Scheduled messages", "clock", "schedules"),
             ]),
     ];
@@ -82,20 +116,22 @@ function ToolGroups({ changes = null }) {
                 const buttons = rail.filter(({ panelPlace }) => panelPlace === id);
 
                 return buttons.length
-                    ? buttons.map((button) => button.node)
+                    ? buttons.map((button) => pinnable(button.id, button.title, button.node))
                     : html`<div key=${id} class="tool-place-row">${node}</div>`;
             });
 
     const touch = matchMedia("(pointer: coarse)").matches;
+    const showPip = pipAvailable();
+    const showPeeks = store.state.server?.peeks === true;
 
     return [
-        conversation && menuGroup("Session results", [rows((id) => id === "core:changes")]),
+        conversation && group("Session results", [rows((id) => id === "core:changes")]),
         conversation &&
-            menuGroup("Session panels", [
+            group("Session panels", [
                 rows((id) => quick.has(id) || id.startsWith("ext:")),
                 menuSection("All places", "grid", "all"),
             ]),
-        menuGroup("Application", [
+        group("Application", [
             touch &&
                 menuRow(
                     "Launcher",
@@ -103,15 +139,21 @@ function ToolGroups({ changes = null }) {
                         closeSheet();
                         store.set({ launcher: true });
                     },
-                    { icon: "command", hint: "Sessions, actions, themes" },
+                    { icon: "command" },
                 ),
-            sheetRow("Extensions", "grid", "extensions"),
+            pinnable("core:extensions", "Extensions", sheetRow("Extensions", "grid", "extensions")),
         ]),
-        menuGroup("Across sessions", [
-            sheetRow("All artifacts", "artifact", "all-artifacts"),
-            html`<${PipRailButton} />`,
-            html`<${PeeksRailButton} />`,
-            rail.filter(({ panelPlace }) => !visible.has(panelPlace)).map(({ node }) => node),
+        group("Across sessions", [
+            pinnable(
+                "core:all-artifacts",
+                "All artifacts",
+                sheetRow("All artifacts", "artifact", "all-artifacts"),
+            ),
+            showPip && pinnable("core:pip", "PiP", html`<${PipRailButton} />`),
+            showPeeks && pinnable("core:peeks", "Peek tiles", html`<${PeeksRailButton} />`),
+            rail
+                .filter(({ panelPlace }) => !visible.has(panelPlace))
+                .map((button) => pinnable(button.id, button.title, button.node)),
         ]),
     ];
 }

@@ -1,31 +1,30 @@
 // The model picker: a menu over the model chip, searchable once there are many models; and the same menu for the model
 // and thinking level new sessions start with.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { actions, api, attempt, closeSheet, openSheet, store } from "../store.js";
-import { useDragToClose } from "../gestures.js";
 import { favoriteModels, setModelFavorite } from "../model-favorites.js";
 import { openUsage, serverNow, sessionUsage, UsageMeter } from "./usage.js";
 import { summary, USAGE_ICONS, usedShare } from "../usage.js";
 import {
     anchorStyle,
-    BOTTOM_SHEETS,
     formatTokens,
     html,
     Icon,
     MODEL_SEARCH_AT,
     popAnchor,
     scrimPress,
+    SheetInfo,
     Spinner,
+    usePicker,
 } from "../ui.js";
 
 /** Over the message box the picker is 330px wide; on a phone, the width `popAnchor` gives. */
-const widthOf = (anchor) =>
-    matchMedia("(min-width: 700px)").matches ? Math.min(anchor.width, 330) : anchor.width;
-
-const coarsePointer = matchMedia("(pointer: coarse)").matches;
+const modelWidth = () => (matchMedia("(min-width: 700px)").matches ? 330 : 420);
 
 /** Where the picker opens: above the message box's model chip (`popAnchor`). */
-const modelAnchor = () => popAnchor(".model-chip");
+const modelAnchor = (selector = ".model-chip") => popAnchor(selector, modelWidth());
+
+const optionId = (model) => `model-option-${encodeURIComponent(`${model.provider}/${model.id}`)}`;
 
 /** Whether the server keeps a default model: one started before it did sends none, and would ignore one. */
 export const defaultsKept = () => store.state.server?.defaultModel !== undefined;
@@ -74,7 +73,7 @@ function usageWords(view, now) {
           ? "does not report usage"
           : view.state === "ok"
             ? "limits open"
-            : "reset, waiting for new numbers";
+            : "reset";
 }
 
 /** One row over the models: the session's provider and how much of its limits is left, opening every provider's. */
@@ -114,9 +113,12 @@ function UsageRow() {
  * and thinking level new sessions start with instead, and stays open for both.
  */
 export function ModelPicker() {
-    const { models, server, me } = store.state;
+    const info = useContext(SheetInfo);
+    const { models, server, me, sheet } = store.state;
     const [pipId] = useState(() => store.state.sheet?.pipId);
-    const view = pipId === undefined ? store.state.view : store.state.pipView;
+    const [fromBoard] = useState(() => store.state.sheet?.pipBoard === true);
+    const view =
+        pipId === undefined ? store.state.view : fromBoard ? store.state.view : store.state.pipView;
     const locked =
         pipId !== undefined &&
         (view.conversation?.id !== pipId ||
@@ -142,23 +144,21 @@ export function ModelPicker() {
     // Decided once: a search box that went away when emptied would take the caret with it.
     const [searchable] = useState(() => models.length > MODEL_SEARCH_AT || query !== "");
     const [picked, setPicked] = useState(0);
-    const [anchor, setAnchor] = useState(() =>
-        forDefault || pipId !== undefined ? null : modelAnchor(),
-    );
     const box = useRef(null);
     const search = useRef(null);
     const list = useRef(null);
-    const alive = useRef(true);
     // Arrows scroll the list to the model they reach; the mouse does not, or the list would run away under it.
     const keyed = useRef(false);
     const agent = view.agent;
 
-    // On a phone, a swipe away from where it opens closes it, as a sheet's does.
-    useDragToClose(box, {
-        dir: anchor?.down ? "up" : "down",
-        onClose: closeSheet,
-        enabled: BOTTOM_SHEETS.matches,
-    });
+    const anchor = usePicker(
+        box,
+        search,
+        list,
+        forDefault || (pipId !== undefined && !fromBoard)
+            ? null
+            : () => modelAnchor(fromBoard ? ".pip-board-model" : ".model-chip"),
+    );
     const owner = me?.role === "owner";
     const chosen = server?.defaultModel ?? null;
     const isDefault = (model) =>
@@ -188,11 +188,12 @@ export function ModelPicker() {
         models.some((model) => (!favoritesOnly || isFavorite(model)) && matches(model, query));
     const lockedReason =
         pipId !== undefined && view.conversation?.id !== pipId
-            ? "Loading PiP — model and thinking controls will unlock in a moment."
-            : "PiP is working — wait for it to finish before changing model or thinking.";
+            ? "Loading PiP…"
+            : "Wait for PiP to finish before changing model or thinking.";
     const busy = saving !== null;
     // The list can change while the picker is open.
     const active = Math.max(0, Math.min(picked, shown.length - 1));
+    const highlighted = shown[active] && optionId(shown[active]);
     // The session's model and level are the default already.
     const sessionIsDefault =
         !forDefault &&
@@ -207,28 +208,18 @@ export function ModelPicker() {
             }),
         );
 
-    useEffect(() => {
-        alive.current = true;
-        // The default's picker has no chip to open from: it stays in the middle.
-        const place = () => setAnchor(forDefault || pipId !== undefined ? null : modelAnchor());
-        const onKey = (event) => event.key === "Escape" && closeSheet();
+    // A new model or default goes first in the list: the highlight goes with it.
+    const currentSpec = current ? `${current.provider}/${current.modelId}` : "";
 
-        addEventListener("resize", place);
-        visualViewport?.addEventListener("resize", place);
-        addEventListener("keydown", onKey);
-        // Keys go to the picker, not the message box behind it. Phones keep their keyboard down until the search is tapped.
-        (searchable && !coarsePointer ? search.current : box.current)?.focus({
-            preventScroll: true,
-        });
-
-        return () => {
-            alive.current = false;
-            removeEventListener("resize", place);
-            visualViewport?.removeEventListener("resize", place);
-            removeEventListener("keydown", onKey);
-        };
-    }, []);
     useEffect(() => {
+        setPicked(0);
+    }, [currentSpec]);
+
+    // Filtering starts at the first match, even if the old list was scrolled far down.
+    useLayoutEffect(() => {
+        list.current?.scrollTo({ top: 0 });
+    }, [query, showAll, favoritesOnly]);
+    useLayoutEffect(() => {
         if (!keyed.current) {
             return;
         }
@@ -236,6 +227,11 @@ export function ModelPicker() {
         keyed.current = false;
         list.current?.querySelector(".pop-menu-row.on")?.scrollIntoView({ block: "nearest" });
     }, [active]);
+
+    const save = (what, request) => {
+        setSaving(what);
+        void request.finally(() => box.current && setSaving(null));
+    };
 
     const pick = (model) => {
         if (locked || busy) {
@@ -250,8 +246,7 @@ export function ModelPicker() {
                 return;
             }
 
-            setSaving(spec);
-            void setDefault(model, level).finally(() => alive.current && setSaving(null));
+            save(spec, setDefault(model, level));
 
             return;
         }
@@ -262,11 +257,16 @@ export function ModelPicker() {
             return;
         }
 
-        setSaving(spec);
-        void attempt(async () => {
-            await configure({ model: { provider: model.provider, modelId: model.id } });
-            closeSheet();
-        }).finally(() => alive.current && setSaving(null));
+        save(
+            spec,
+            attempt(async () => {
+                await configure({ model: { provider: model.provider, modelId: model.id } });
+
+                if (store.state.sheet === sheet) {
+                    closeSheet();
+                }
+            }),
+        );
     };
 
     const think = (each) => {
@@ -274,12 +274,11 @@ export function ModelPicker() {
             return;
         }
 
-        setSaving(`think:${each}`);
         const run = forDefault
             ? setDefault(defaultModel, each)
             : attempt(() => configure({ thinkingLevel: each }));
 
-        void run.finally(() => alive.current && setSaving(null));
+        save(`think:${each}`, run);
     };
 
     // Arrows and Enter move through the models, and Tab switches scoped and all, from the search box or the picker
@@ -287,7 +286,8 @@ export function ModelPicker() {
     const onKeyDown = (event) => {
         if (
             event.isComposing ||
-            (event.target !== search.current && event.target !== box.current)
+            event.keyCode === 229 ||
+            (event.target !== search.current && event.target !== list.current)
         ) {
             return;
         }
@@ -300,7 +300,6 @@ export function ModelPicker() {
             event.preventDefault();
             setShowAll((all) => !all);
             setPicked(0);
-            list.current?.scrollTo({ top: 0 });
 
             return;
         }
@@ -334,11 +333,13 @@ export function ModelPicker() {
     >
         <section
             class=${`pop-menu model-menu ${anchor ? (anchor.down ? "down" : "") : "free"}`}
-            style=${anchorStyle(anchor && { ...anchor, width: widthOf(anchor) })}
+            data-state=${info?.closing ? "closing" : undefined}
+            style=${anchorStyle(anchor)}
             ref=${box}
             role="dialog"
             aria-modal="true"
             aria-label=${forDefault ? "Default model" : "Model"}
+            aria-busy=${busy}
             aria-keyshortcuts=${scopedModels.length > 0 ? "Tab" : undefined}
             tabindex="-1"
             onKeyDown=${onKeyDown}
@@ -396,6 +397,15 @@ export function ModelPicker() {
                     <input
                         ref=${search}
                         placeholder="Search models"
+                        aria-label="Search models"
+                        autocapitalize="off"
+                        autocomplete="off"
+                        spellcheck="false"
+                        role="combobox"
+                        aria-expanded="true"
+                        aria-autocomplete="list"
+                        aria-controls="model-options"
+                        aria-activedescendant=${highlighted}
                         aria-keyshortcuts=${scopedModels.length > 0 ? "Tab" : undefined}
                         value=${query}
                         onInput=${(event) => {
@@ -407,6 +417,7 @@ export function ModelPicker() {
             }
             ${
                 favorites.size > 0 &&
+                models.length > 0 &&
                 html`<div class="segmented model-filters" role="group" aria-label="Filter models">
                     <button
                         class=${favoritesOnly ? "" : "on"}
@@ -436,10 +447,18 @@ export function ModelPicker() {
                     ${lockedReason}
                 </div>`
             }
-            <div class="pop-menu-list" ref=${list} role="listbox" aria-label="Models">
+            <div
+                class="pop-menu-list"
+                id="model-options"
+                ref=${list}
+                role="listbox"
+                aria-label="Models"
+                tabindex="-1"
+                aria-activedescendant=${highlighted}
+            >
                 ${
                     models.length === 0 &&
-                    html`<p class="muted pop-menu-note">
+                    html`<p class="muted pop-menu-note" role="status">
                         No models are available. Add a provider first.
                     </p>`
                 }
@@ -447,7 +466,7 @@ export function ModelPicker() {
                     models.length > 0 &&
                     shown.length === 0 &&
                     html`<div class="muted pop-menu-note model-empty">
-                        <p>
+                        <p role="status">
                             ${favoritesOnly && query.trim() === "" ? "No favorites in this model scope." : `No model matches “${query.trim()}”.`}
                         </p>
                         ${
@@ -473,7 +492,11 @@ export function ModelPicker() {
                     return html`<div class="model-row-wrap" key=${spec}>
                         <button
                             class=${`pop-menu-row ${index === active ? "on" : ""} ${isCurrent(model) ? "current" : ""}`}
+                            id=${optionId(model)}
                             role="option"
+                            aria-busy=${pending}
+                            aria-posinset=${index + 1}
+                            aria-setsize=${shown.length}
                             aria-selected=${isCurrent(model)}
                             disabled=${locked || busy}
                             title=${`${spec} · ${formatTokens(model.contextWindow)} context${model.images ? " · images" : ""}`}
@@ -486,7 +509,7 @@ export function ModelPicker() {
                                     ${model.provider}${!forDefault && isDefault(model) ? " · default" : ""}${model.signIn ? " · needs sign-in" : ""}
                                 </span>
                             </span>
-                            ${pending ? html`<${Spinner} />` : isCurrent(model) && html`<${Icon} name="check" size=${14} />`}
+                            ${pending ? html`<${Spinner} label="Saving" />` : isCurrent(model) && html`<${Icon} name="check" size=${14} />`}
                         </button>
                         <button
                             type="button"
@@ -536,18 +559,23 @@ export function ModelPicker() {
                     : forDefault
                       ? html`<div class="pop-menu-foot pop-menu-default">
                           <span class="muted">
-                              The owner default wins over project settings. Clear it to use a trusted project's model and thinking defaults for later new sessions. Existing sessions do not change.
+                              Overrides project defaults for new sessions. Existing sessions are unchanged.
                           </span>
                           ${
                               chosen
                                   ? html`<button
                                         class="pop-menu-link"
-                                        onClick=${() => attempt(() => actions.setDefaultModel(null))}
+                                        disabled=${busy}
+                                        onClick=${() =>
+                                            save(
+                                                "default",
+                                                attempt(() => actions.setDefaultModel(null)),
+                                            )}
                                     >
-                                        Clear owner default: use project defaults, then last picked
+                                        ${saving === "default" ? "Clearing…" : "Clear owner default"}
                                     </button>`
                                   : html`<span class="muted">
-                                        No owner default: new sessions use trusted project defaults, then the last model picked, then Pi's global default.
+                                        No default set: falls back to project default, last picked, then Pi's global default.
                                     </span>`
                           }
                       </div>`
@@ -563,9 +591,10 @@ export function ModelPicker() {
                                     : html`<button
                                           class="pop-menu-link"
                                           title="New sessions start with this model and thinking level"
-                                          onClick=${() => setDefault(agent.model, agent.thinkingLevel ?? "off")}
+                                          disabled=${busy}
+                                          onClick=${() => save("default", setDefault(agent.model, agent.thinkingLevel ?? "off"))}
                                       >
-                                          Make default
+                                          ${saving === "default" ? "Saving…" : "Make default"}
                                       </button>`
                             }
                         </div>`

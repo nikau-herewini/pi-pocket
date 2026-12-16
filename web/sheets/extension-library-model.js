@@ -3,6 +3,7 @@ const GROUPS = {
     "Agents & automation": {
         "agent-teams": ["fork", "Delegate to linked sessions."],
         subagents: ["users", "Hand off a focused piece of work."],
+        antigravity: ["pulse", "Delegate whole tasks to Google's Antigravity CLI."],
         schedules: ["clock", "Send a message later or on repeat."],
         "run-outcomes": ["check", "Label a finished run’s report."],
         background: ["terminal", "Run and monitor background commands."],
@@ -25,6 +26,8 @@ const GROUPS = {
         browser: ["globe", "Open and inspect pages with Pi."],
         "session-tags": ["star", "Organize sessions with shared labels."],
         "session-cleanup": ["archive", "Clean up archived sessions and their worktrees."],
+        hush: ["mic", "Dictate with speech recognised on this server."],
+        "pippen-voice": ["pulse", "Speak PiP’s replies aloud on this server."],
     },
     "Creation & display": {
         artifacts: ["artifact", "Publish pages, slides and other artifacts."],

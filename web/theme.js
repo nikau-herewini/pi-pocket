@@ -36,7 +36,7 @@ export function textSizeOf(value) {
     return Math.min(MAX_TEXT, Math.max(MIN_TEXT, Math.round(size / STEP_TEXT) * STEP_TEXT));
 }
 
-export const SIDEBAR_WIDTH = 432;
+const SIDEBAR_WIDTH = 376;
 
 const DEFAULTS = {
     /**
@@ -67,8 +67,6 @@ const DEFAULTS = {
     width: "comfortable",
     /** The sidebar on wide screens: "open", or "rail" (icons and numbered sessions only). */
     sidebar: "open",
-    /** A labeled rail and a readable session list. A saved width still wins. */
-    sidebarWidth: SIDEBAR_WIDTH,
     /**
      * How sessions are switched: false for the sidebar's list; true for tabs, a strip of the numbered sessions above the
      * conversation (`session-tabs.js`), which Appearance pairs with the folded sidebar.
@@ -85,12 +83,18 @@ const DEFAULTS = {
     peeks: false,
     /** How fast the last answer came, in the status line under the message box. Off until turned on. */
     speed: false,
-    /** Pi's current thought above the live line, and its finished thoughts open. Off until turned on. */
-    showThinking: false,
+    /**
+     * Pi's thinking, as "off" (none drawn), "folded" (drawn as a line, or the live thought's chevron, and its words
+     * once opened by hand), or "open" (the live thought as it streams, and the finished ones' words). Off until turned
+     * on.
+     */
+    showThinking: "off",
+    /** The mode Alt+T and the launcher turn Show thinking on to: the last one that showed it ("folded" or "open"). */
+    showThinkingLast: "open",
     /**
      * Pi's thinking and tool calls stay folded into their one line until opened, also while they run and in the newest
-     * turn; off, the newest turn's groups open as they come. A group opened or closed by hand keeps that choice, and a
-     * thought alone in its group still follows Show thinking. Off until turned on.
+     * turn, and a thought alone in its group keeps its words shut; off, the newest turn's groups open as they come. A
+     * group opened or closed by hand keeps that choice. Off until turned on.
      */
     foldActivity: false,
     /**
@@ -106,11 +110,22 @@ const DEFAULTS = {
     quoteStyle: "fade",
     /**
      * Going back to a session that changed while this tab was away: wait behind the loading screen until its updates
-     * come, then show it whole. Off, the tab's copy of it shows at once and the updates slide in (`holdsFor` in store.js).
+     * come, then show it whole. Off, the tab's copy of it shows at once and the updates slide in (`holdsFor` in view-cache.js).
      */
     waitForUpdates: false,
     /** This browser's own layout of each slot (`slots.js`): `{ [slot]: { order: [ids], hidden: { [id]: boolean } } }`. */
     layout: {},
+    /** Shortcut ids pinned directly to the rail (`ext:<module>:<id>` or `core:<id>`), in pin order. */
+    railPins: [],
+    /** Assistant mode: hold its shortcut to talk to PiP in a dimmed voice overlay. On by default. */
+    assistantMode: true,
+    /**
+     * Assistant mode's shortcut, `{ code, ctrl, alt, shift, meta }` matched on `event.code`, or null for the platform's
+     * default (`assistant-shortcut.js`).
+     */
+    assistantShortcut: null,
+    /** Spoken replies in Assistant mode, when a speech extension (`pocket.speech`) is active. Off by default. */
+    assistantSpeak: false,
 };
 
 function readJson(key, fallback) {
@@ -129,35 +144,52 @@ const lightQuery = matchMedia("(prefers-color-scheme: light)");
 
 /** Set once this browser's saved look has the sidebar's width for the rail beside the list. */
 const RAIL_KEY = "pocket.railBeside";
-/** Set once this browser's saved look has the soft tiles' text size and sidebar. */
+/** Version 1 moved to soft tiles, 2 retired the Places width, 3 saves only explicit resizes. */
 const SOFT_KEY = "pocket.softTiles";
 
-/**
- * What this browser saved. The sidebar's usual width was 300 before the rail went beside the list, then 324, and is
- * was 312 with soft tiles. The text size was the whole app's, 12 to 16; it is now the conversation's, a step larger.
- */
+/** What this browser saved. Earlier versions stored the default width even without a resize. */
 function savedPrefs() {
     const saved = readJson(KEY, {});
 
-    if (localStorage.getItem(SOFT_KEY) !== null) {
+    // Show thinking was a switch until it had three choices: true showed every thought open.
+    if (typeof saved.showThinking === "boolean") {
+        saved.showThinking = saved.showThinking ? "open" : "off";
+        localStorage.setItem(KEY, JSON.stringify(saved));
+    }
+
+    const version = localStorage.getItem(SOFT_KEY);
+
+    if (version === "3") {
         return saved;
     }
 
-    // Either usual width, the one from before the rail went beside the list too.
-    const usual =
-        saved.sidebarWidth === 324 ||
-        (saved.sidebarWidth === 300 && !localStorage.getItem(RAIL_KEY));
-    const next = {
-        ...saved,
-        ...(usual && { sidebarWidth: DEFAULTS.sidebarWidth }),
-        ...(typeof saved.text === "number" && { text: saved.text + 1 }),
-    };
+    if (version === null) {
+        if (
+            saved.sidebarWidth === 324 ||
+            (saved.sidebarWidth === 300 && !localStorage.getItem(RAIL_KEY))
+        ) {
+            delete saved.sidebarWidth;
+        }
 
-    localStorage.setItem(RAIL_KEY, "1");
-    localStorage.setItem(SOFT_KEY, "1");
-    localStorage.setItem(KEY, JSON.stringify(next));
+        if (typeof saved.text === "number") {
+            saved.text += 1;
+        }
 
-    return next;
+        localStorage.setItem(RAIL_KEY, "1");
+    }
+
+    // A width that was the default in a different version is a deliberate choice here.
+    if (
+        (version === "1" && saved.sidebarWidth === 432) ||
+        (version === "2" && saved.sidebarWidth === 344)
+    ) {
+        delete saved.sidebarWidth;
+    }
+
+    localStorage.setItem(KEY, JSON.stringify(saved));
+    localStorage.setItem(SOFT_KEY, "3");
+
+    return saved;
 }
 
 /**
@@ -200,6 +232,7 @@ function inForce() {
 
     return {
         ...own,
+        sidebarWidth: own.sidebarWidth ?? SIDEBAR_WIDTH,
         ...(fallback && !chosen.look ? { look: fallback.look } : {}),
         // Colors nobody chose are the owner's default, or else the app's: what this browser saved before it chose none
         // (the desktop's colors, once the default) does not stand.
@@ -214,6 +247,30 @@ store.set({
 });
 
 export const prefs = () => store.state.appearance;
+
+/** Show thinking's choices, as Appearance lists them: its mode, and its name there. */
+export const THINKING_MODES = [
+    ["off", "Off"],
+    ["folded", "Folded"],
+    ["open", "Open"],
+];
+
+/** Show thinking's name in a notice: "Show thinking: Folded." */
+export const thinkingName = (mode) =>
+    THINKING_MODES.find(([value]) => value === mode)?.[1] ?? "Off";
+
+/**
+ * Show thinking off, or back to the way it showed last (Appearance's Folded or Open), for Alt+T and the launcher. Returns
+ * the mode it is now, for the notice.
+ */
+export function toggleThinking() {
+    const mode = prefs().showThinking;
+    const next = mode === "off" ? (prefs().showThinkingLast ?? "open") : "off";
+
+    setPrefs({ showThinking: next, showThinkingLast: mode === "off" ? next : mode });
+
+    return next;
+}
 
 /** The settings that move the windows: with Fluid motion, changing one morphs the layout (`morph`). */
 const MORPHS = new Set(["sidebar", "width", "tiling"]);
@@ -231,8 +288,8 @@ function morph(change) {
         motionLevel() !== "fluid" ||
         typeof document.startViewTransition !== "function" ||
         document.visibilityState !== "visible" ||
-        // The windows would draw over a sheet or the launcher while they move: with one open, change at once.
-        document.querySelector(".overlay, .launcher-overlay")
+        // The windows would draw over a sheet, the launcher, or Assistant mode while they move: change at once.
+        document.querySelector(".overlay, .launcher-overlay, .assistant-overlay")
     ) {
         return false;
     }
@@ -319,6 +376,28 @@ export function movePin(id, last) {
 
     localStorage.setItem(PINNED, JSON.stringify(pinned));
     store.set({ pinned });
+}
+
+// ─── Pinned rail shortcuts (this browser) ────────────────────────────────────────
+
+/** Shortcut ids pinned to the rail, in pin order. */
+export function railPins() {
+    const list = prefs().railPins;
+
+    return Array.isArray(list) ? list : [];
+}
+
+/** Whether shortcut `id` is pinned directly to the rail. */
+export function isRailPinned(id) {
+    return railPins().includes(id);
+}
+
+/** Pin or unpin shortcut `id` on the rail. */
+export function toggleRailPin(id) {
+    const current = railPins();
+    const next = current.includes(id) ? current.filter((each) => each !== id) : [...current, id];
+
+    setPrefs({ railPins: next });
 }
 
 // ─── Palettes ───────────────────────────────────────────────────────────────────

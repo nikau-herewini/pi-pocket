@@ -85,7 +85,8 @@ function tight(row) {
 /**
  * The message box's row: the `composer` slot's items, then ⋯ with those that fold, then `children` (Steer and Queue,
  * the mic, Send, and Stop, which stay). `context` is what the slot's items get; `fits` is a string of what changes the
- * items' widths: the row measures again when it changes.
+ * items' widths: the row measures again when it changes. On a wide row, Stop fits before the mic and Send so both
+ * keep their positions. On a phone, the mic and Send share one slot beside Stop.
  */
 export function ComposerRow({ context, fits, children }) {
     const row = useRef(null);
@@ -163,7 +164,7 @@ export function ComposerRow({ context, fits, children }) {
         ${slotItems("composer", context)
             .filter(({ id }) => !gone.has(id))
             .map(({ node }) => node)}
-        ${entries.length > 0 && html`<${MoreButton} entries=${entries} />`} ${children}
+        ${entries.length > 0 && html`<${MoreButton} entries=${entries} />`} ${children(narrow)}
     </div>`;
 }
 
@@ -218,7 +219,6 @@ export function ComposerMoreSheet() {
     }
 
     return html`<${Sheet} title="More actions" onClose=${close} className="more-sheet">
-        <p class="muted small more-lead">From the message box, in its order.</p>
         <div class="more-list" data-part="composer-more-sheet">
             ${entries.map(
                 (entry) => html`<button
@@ -247,6 +247,5 @@ export function ComposerMoreSheet() {
                 </button>`,
             )}
         </div>
-        <p class="muted small more-foot">Appearance sets the order and what shows.</p>
     <//>`;
 }

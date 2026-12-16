@@ -2,12 +2,14 @@
  * `/api`: the routes the web app calls. Each needs a signed-in person, and each but a GET needs the `X-Pocket` header,
  * which a form on another site cannot send. A conversation's routes are in `conversation-routes.ts`.
  */
-import { readdirSync, statSync } from "node:fs";
+import { type Dirent, readdirSync } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import QRCode from "qrcode";
 import { MAX_PEEKS } from "../app.ts";
+import { MAX_SEEN_ITEMS } from "../seen.ts";
 import {
     type Auth,
     COOKIE,
@@ -23,7 +25,9 @@ import {
 import type { User } from "../config.ts";
 import { MAX_AVATAR, readAvatar } from "../avatars.ts";
 import { HttpError } from "../errors.ts";
+import { isPrivateManagedWorktreePath } from "../file-policy.ts";
 import { desktopTheme, wallpaperFile } from "../omarchy.ts";
+import { expandHome } from "../paths.ts";
 import { runningBoard, runningNow } from "../running.ts";
 import { serveImage } from "./assets.ts";
 import { browserRoutes } from "./browser-routes.ts";
@@ -41,12 +45,261 @@ import {
 } from "./io.ts";
 import { pushRoutes } from "./push-routes.ts";
 
+/** How long a symlink's target may take to answer before the folder picker leaves it out. */
+const SYMLINK_STAT_MS = 1000;
+
+/**
+ * Cap active OS symlink stats below Node's default 4-thread libuv pool so stuck mounts cannot
+ * starve server-wide async I/O. Timing out stops waiting, but cannot cancel an in-flight OS stat.
+ */
+const MAX_ACTIVE_SYMLINK_STATS = 2;
+
+type SymlinkStat = (target: string) => Promise<boolean>;
+
+interface PendingLink {
+    active: boolean;
+    waiters: Set<(isDir: boolean) => void>;
+}
+
+const defaultStatLink: SymlinkStat = (target) =>
+    stat(target).then(
+        (info) => info.isDirectory(),
+        () => false,
+    );
+
+function createLinkQueue(statLink: SymlinkStat) {
+    const pending = new Map<string, PendingLink>();
+    let active = 0;
+
+    const dispatch = (): void => {
+        for (const [target, entry] of pending) {
+            if (active >= MAX_ACTIVE_SYMLINK_STATS) {
+                return;
+            }
+
+            if (entry.active) {
+                continue;
+            }
+
+            entry.active = true;
+            active++;
+
+            void Promise.resolve()
+                .then(() => statLink(target))
+                .catch(() => false)
+                .then((isDir) => {
+                    active--;
+                    pending.delete(target);
+
+                    for (const notify of entry.waiters) {
+                        notify(isDir);
+                    }
+
+                    entry.waiters.clear();
+                    dispatch();
+                });
+        }
+    };
+
+    return (targets: string[], timeoutMs: number): Promise<Set<string>> =>
+        new Promise((resolve) => {
+            const dirs = new Set<string>();
+            const subs: [string, PendingLink, (isDir: boolean) => void][] = [];
+            let remaining = targets.length;
+            let done = false;
+
+            const finish = (): void => {
+                if (done) {
+                    return;
+                }
+
+                done = true;
+                clearTimeout(timer);
+
+                for (const [target, entry, onResult] of subs) {
+                    entry.waiters.delete(onResult);
+
+                    if (!entry.active && entry.waiters.size === 0) {
+                        pending.delete(target);
+                    }
+                }
+
+                resolve(dirs);
+            };
+
+            const timer = setTimeout(finish, timeoutMs);
+
+            timer.unref?.();
+
+            for (const target of targets) {
+                let entry = pending.get(target);
+
+                if (entry === undefined) {
+                    entry = { active: false, waiters: new Set() };
+                    pending.set(target, entry);
+                }
+
+                const onResult = (isDir: boolean): void => {
+                    if (isDir) {
+                        dirs.add(target);
+                    }
+
+                    if (--remaining === 0) {
+                        finish();
+                    }
+                };
+
+                entry.waiters.add(onResult);
+                subs.push([target, entry, onResult]);
+            }
+
+            dispatch();
+        });
+}
+
+const linkQueues = new WeakMap<SymlinkStat, ReturnType<typeof createLinkQueue>>();
+
+/**
+ * The folders inside `path`, with symlinks to folders too. A symlink's target may hang (a stale automount), which
+ * stopped the whole server when this was a synchronous stat; a target that takes too long is left out instead.
+ * `readDir` and `statLink` let a test give a hanging target.
+ */
+export async function listSubfolders(
+    path: string,
+    showHidden: boolean,
+    {
+        statLink = defaultStatLink,
+        readDir = () => readdirSync(path, { withFileTypes: true }),
+        timeoutMs = SYMLINK_STAT_MS,
+    }: {
+        statLink?: SymlinkStat;
+        readDir?: () => Dirent[];
+        timeoutMs?: number;
+    } = {},
+): Promise<{ name: string; path: string }[]> {
+    const visible = readDir().filter((entry) => showHidden || !entry.name.startsWith("."));
+    const linkTargets = visible
+        .filter((entry) => entry.isSymbolicLink())
+        .map((entry) => join(path, entry.name));
+    let linkDirs = new Set<string>();
+
+    if (linkTargets.length > 0) {
+        let queue = linkQueues.get(statLink);
+
+        if (queue === undefined) {
+            queue = createLinkQueue(statLink);
+            linkQueues.set(statLink, queue);
+        }
+
+        linkDirs = await queue(linkTargets, timeoutMs);
+    }
+
+    return visible
+        .filter((entry) =>
+            entry.isSymbolicLink() ? linkDirs.has(join(path, entry.name)) : entry.isDirectory(),
+        )
+        .map((entry) => ({ name: entry.name, path: join(path, entry.name) }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** This machine's non-internal IPv4 addresses, for invite links other devices on its networks can open. */
 function lanAddresses(): string[] {
     return Object.values(networkInterfaces())
         .flat()
         .filter((net) => net !== undefined && net.family === "IPv4" && !net.internal)
         .map((net) => net!.address);
+}
+
+/**
+ * The machine's drive roots on Windows (`C:\`, `R:\`, …), for the folder picker. Probed off the
+ * main thread with a bounded timeout so an unreachable mapped network drive can never freeze the
+ * server, and refreshed in the background at most once a minute. Empty on other platforms.
+ */
+const DRIVE_PROBE_TIMEOUT_MS = 1_500;
+const DRIVE_CACHE_TTL_MS = 60_000;
+let cachedDrives: { at: number; roots: string[] } | undefined;
+let refreshingDrives: Promise<string[]> | undefined;
+
+async function defaultDriveExists(path: string): Promise<boolean> {
+    try {
+        await access(path);
+
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function probeWindowsDrives(
+    platform: NodeJS.Platform = process.platform,
+    exists: (path: string) => Promise<boolean> | boolean = defaultDriveExists,
+    timeoutMs: number = DRIVE_PROBE_TIMEOUT_MS,
+): Promise<string[]> {
+    if (platform !== "win32") {
+        return [];
+    }
+
+    const letters = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((letter) => `${letter}:\\`);
+    const checks = await Promise.all(
+        letters.map(async (root) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+
+            try {
+                const probe = Promise.resolve()
+                    .then(() => exists(root))
+                    .catch(() => false);
+                const timed = new Promise<boolean>((resolve) => {
+                    timer = setTimeout(() => resolve(false), timeoutMs);
+                    timer.unref?.();
+                });
+
+                return (await Promise.race([probe, timed])) ? root : undefined;
+            } finally {
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                }
+            }
+        }),
+    );
+
+    return checks.filter((root): root is string => root !== undefined);
+}
+
+function refreshWindowsDrives(): Promise<string[]> {
+    if (refreshingDrives === undefined) {
+        const pending = probeWindowsDrives().then((roots) => {
+            cachedDrives = { at: Date.now(), roots };
+
+            return roots;
+        });
+
+        refreshingDrives = pending;
+        pending
+            .catch(() => {})
+            .finally(() => {
+                if (refreshingDrives === pending) {
+                    refreshingDrives = undefined;
+                }
+            });
+    }
+
+    return refreshingDrives;
+}
+
+async function windowsDrives(): Promise<string[]> {
+    if (process.platform !== "win32") {
+        return [];
+    }
+
+    if (cachedDrives === undefined) {
+        return refreshWindowsDrives();
+    }
+
+    if (Date.now() - cachedDrives.at > DRIVE_CACHE_TTL_MS) {
+        void refreshWindowsDrives();
+    }
+
+    return cachedDrives.roots;
 }
 
 /** The `/api` routes. Each HTTP handler makes its own, and its event streams live as long as it does. */
@@ -277,6 +530,34 @@ export function createApi(options: HttpOptions, auth: Auth) {
             return json(response, 200, { ok: true });
         }
 
+        // When this person looked at sessions, for their other tabs and devices (`seen.ts`). A look that is not whole is
+        // left out, and the rest still count.
+        if (first === "seen" && method === "POST") {
+            const body = await readJson<{ items?: unknown }>(request);
+
+            if (!Array.isArray(body.items) || body.items.length > MAX_SEEN_ITEMS) {
+                throw new HttpError(
+                    400,
+                    `items must be a list of at most ${MAX_SEEN_ITEMS} looks, each with a session id and a time`,
+                );
+            }
+
+            const looks = body.items.flatMap((item: unknown) => {
+                const { id, at } = (item ?? {}) as { id?: unknown; at?: unknown };
+
+                return Number.isSafeInteger(id) &&
+                    (id as number) >= 0 &&
+                    Number.isSafeInteger(at) &&
+                    (at as number) >= 0
+                    ? [{ id: id as number, at: at as number }]
+                    : [];
+            });
+
+            app.seen.add(user, looks);
+
+            return json(response, 200, { ok: true });
+        }
+
         // A tab shows another session, or the list (`c` null), on the connection it has; `have` is what it kept of it.
         if (first === "switch" && method === "POST") {
             const body = await readJson<{
@@ -331,6 +612,52 @@ export function createApi(options: HttpOptions, auth: Auth) {
             );
 
             return json(response, 200, { pip: app.pip.state(user) });
+        }
+
+        // Assistant mode asks PiP: once for each request id, answered with the turn's first snapshot.
+        if (first === "pip" && second === "ask" && third === undefined && method === "POST") {
+            const body = await readJson<{ text?: unknown; requestId?: unknown }>(request);
+
+            return json(
+                response,
+                200,
+                await app.assistantTurns.ask(user, body.text, body.requestId),
+            );
+        }
+
+        // One turn of assistant mode, as a long poll: it answers when the turn differs from `v`, or after a while.
+        if (
+            first === "pip" &&
+            second === "turns" &&
+            third !== undefined &&
+            fourth === undefined &&
+            method === "GET"
+        ) {
+            const turn = /^\d{1,16}$/.test(third) ? Number(third) : NaN;
+            const have = Number(url.searchParams.get("have") ?? 0);
+            const gone = new AbortController();
+
+            if (!Number.isSafeInteger(turn) || turn <= 0) {
+                throw new HttpError(404, "No such turn");
+            }
+
+            response.on("close", () => gone.abort());
+
+            const snapshot = await app.assistantTurns.wait(
+                user,
+                turn,
+                Number.isSafeInteger(have) && have > 0 ? have : 0,
+                (url.searchParams.get("v") ?? "").slice(0, 32),
+                url.searchParams.get("visible") === "1",
+                gone.signal,
+            );
+
+            // The browser went away while it waited: nothing to answer.
+            if (response.destroyed || response.writableEnded) {
+                return;
+            }
+
+            return json(response, 200, snapshot);
         }
 
         // Webhooks: the ones this person may manage, with the address to give other services; making and removing one.
@@ -605,6 +932,22 @@ export function createApi(options: HttpOptions, auth: Auth) {
             return json(response, 200, await app.commands.continuePiSession(user, body.path));
         }
 
+        if (first === "worktree-preview" && second === undefined && method === "GET") {
+            const gone = new AbortController();
+
+            response.on("close", () => gone.abort());
+
+            return json(
+                response,
+                200,
+                await app.commands.previewWorktree(
+                    user,
+                    url.searchParams.get("cwd") ?? undefined,
+                    gone.signal,
+                ),
+            );
+        }
+
         if (first === "sessions" && second === undefined && method === "POST") {
             const body = await readJson<{ cwd?: string; title?: string; worktree?: unknown }>(
                 request,
@@ -683,11 +1026,23 @@ export function createApi(options: HttpOptions, auth: Auth) {
             const requested = url.searchParams.get("path") || "~";
             const path = app.workspace.checkDirectory(requested);
             const showHidden = url.searchParams.get("hidden") === "1";
-            const dirs: { name: string; path: string }[] = [];
-            let entries;
+            const privateCheck =
+                user.role === "owner"
+                    ? undefined
+                    : {
+                          canonicalDataDir: app.canonicalDataDir,
+                          managedStorage: app.managedStorage,
+                          worktreesDir: app.worktreesDir,
+                      };
+
+            if (privateCheck !== undefined && isPrivateManagedWorktreePath(path, privateCheck)) {
+                throw new HttpError(403, "That folder is private to the owner.");
+            }
+
+            let dirs;
 
             try {
-                entries = readdirSync(path, { withFileTypes: true });
+                dirs = await listSubfolders(path, showHidden);
             } catch (error) {
                 const code = (error as NodeJS.ErrnoException).code;
 
@@ -698,27 +1053,10 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 throw error;
             }
 
-            for (const entry of entries) {
-                if (!showHidden && entry.name.startsWith(".")) {
-                    continue;
-                }
-
-                let isDir = entry.isDirectory();
-
-                if (entry.isSymbolicLink()) {
-                    try {
-                        isDir = statSync(join(path, entry.name)).isDirectory();
-                    } catch {
-                        isDir = false;
-                    }
-                }
-
-                if (isDir) {
-                    dirs.push({ name: entry.name, path: join(path, entry.name) });
-                }
+            if (privateCheck !== undefined) {
+                dirs = dirs.filter((dir) => !isPrivateManagedWorktreePath(dir.path, privateCheck));
             }
 
-            dirs.sort((a, b) => a.name.localeCompare(b.name));
             // A workspace URI is not a folder the picker can open: its provider's module starts sessions there.
             const local = app
                 .sessions(user)
@@ -732,6 +1070,7 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 home: homedir(),
                 dirs: dirs.slice(0, 1000),
                 recent,
+                drives: await windowsDrives(),
             });
         }
 
@@ -741,6 +1080,17 @@ export function createApi(options: HttpOptions, auth: Auth) {
 
             if (typeof body.path !== "string") {
                 throw new HttpError(400, "Name the folder to make.");
+            }
+
+            if (
+                user.role !== "owner" &&
+                isPrivateManagedWorktreePath(expandHome(body.path.trim()), {
+                    canonicalDataDir: app.canonicalDataDir,
+                    managedStorage: app.managedStorage,
+                    worktreesDir: app.worktreesDir,
+                })
+            ) {
+                throw new HttpError(403, "That folder is private to the owner.");
             }
 
             return json(response, 200, { path: app.workspace.makeFolder(user, body.path) });
@@ -754,6 +1104,9 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 subagentModels?: unknown;
                 limitWaitHours?: unknown;
                 classifierModel?: unknown;
+                worktreesEnabled?: unknown;
+                worktreeCleanupOnComplete?: unknown;
+                worktreeCleanupDelayHours?: unknown;
             }>(request);
 
             // One at a time: a second that fails must not leave the first changed.
@@ -765,6 +1118,9 @@ export function createApi(options: HttpOptions, auth: Auth) {
                     body.subagentModels,
                     body.limitWaitHours,
                     body.classifierModel,
+                    body.worktreesEnabled,
+                    body.worktreeCleanupOnComplete,
+                    body.worktreeCleanupDelayHours,
                 ].filter((value) => value !== undefined).length > 1
             ) {
                 throw new HttpError(400, "Change one setting at a time.");
@@ -798,6 +1154,18 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 await app.setDefaultModel(user, body.defaultModel);
             }
 
+            if (body.worktreesEnabled !== undefined) {
+                await app.setWorktreesEnabled(user, body.worktreesEnabled);
+            }
+
+            if (body.worktreeCleanupOnComplete !== undefined) {
+                await app.setWorktreeCleanupOnComplete(user, body.worktreeCleanupOnComplete);
+            }
+
+            if (body.worktreeCleanupDelayHours !== undefined) {
+                await app.setWorktreeCleanupDelayHours(user, body.worktreeCleanupDelayHours);
+            }
+
             return json(response, 200, { ok: true });
         }
 
@@ -827,6 +1195,15 @@ export function createApi(options: HttpOptions, auth: Auth) {
 
             return json(response, 200, {
                 subagentModels: await app.allowSubagentModel(user, body.model, body.allowed),
+            });
+        }
+
+        // Optional per-model auto-compaction context token threshold for ordinary sessions (owner-only).
+        if (first === "model-auto-compact" && second === undefined && method === "POST") {
+            const body = await readJson<{ model?: unknown; tokens?: unknown }>(request);
+
+            return json(response, 200, {
+                modelAutoCompactAt: await app.setModelAutoCompactAt(user, body.model, body.tokens),
             });
         }
 

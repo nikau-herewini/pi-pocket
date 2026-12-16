@@ -496,7 +496,7 @@ for (const annotated of [false, true]) {
             doc: async (kind: unknown) =>
                 kind === LiveDoc && staged.length > 0
                     ? { run: { inputs: ["submission"] } }
-                    : { items: [] },
+                    : { items: [], pending: {} },
             appendEntry: async () => {
                 staged.push("note");
                 route.abort();
@@ -509,6 +509,9 @@ for (const annotated of [false, true]) {
             requireSee: () => {},
             requireSteer: (user: unknown) => assert.equal(user, owner),
             requireDriver: async () => {},
+            requireWorktreeNotReleased: () => {},
+            requireWorktreeNotReleasedInTx: async () => {},
+            sessionCleanup: { autoWorktreeCleanup: { cancelCompletionRelease: () => {} } },
             sessionMeta: () => ({}),
             agentState: async () => ({ model: { provider: "fixture", modelId: "fixture" } }),
             models: { getModel: () => ({ input: ["text"] }) },

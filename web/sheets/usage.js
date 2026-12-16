@@ -1,10 +1,21 @@
 // Usage: how much of each provider's limits remains, from its last response (the owner's `usage` events) or checked on
 // demand for subscription providers when opened. A popover above the status line on wide screens, a bottom sheet on
-// phones. The status line's item (`core:usage`, composer.js) and the model sheet's row open it.
-import { useEffect, useRef, useState } from "preact/hooks";
+// phones. The status line's item (`core:usage`, status-line.js) and the model sheet's row open it.
+import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import { api, closeSheet, openSheet, serverClockOffset, store } from "../store.js";
 import { useDragToClose } from "../gestures.js";
-import { BOTTOM_SHEETS, formatWhen, html, Icon, scrimPress, useMinute, useSecond } from "../ui.js";
+import {
+    BOTTOM_SHEETS,
+    Collapse,
+    formatWhen,
+    html,
+    Icon,
+    scrimPress,
+    SheetInfo,
+    useLayerViewport,
+    useMinute,
+    useSecond,
+} from "../ui.js";
 import {
     agoWords,
     inWords,
@@ -74,7 +85,7 @@ function WindowRow({ window, now }) {
     let sub = null;
 
     if (stale) {
-        sub = `Reset at ${formatWhen(resetLocal)}. Newer numbers arrive with the next response.`;
+        sub = `Reset at ${formatWhen(resetLocal)} · updates on next response`;
     } else if (window.resetAt !== undefined) {
         sub = `${detail}Resets in ${inWords(window.resetAt - now)} · ${formatWhen(resetLocal)}`;
     } else if (detail !== "") {
@@ -96,6 +107,11 @@ function WindowRow({ window, now }) {
     </div>`;
 }
 
+const fallback = (providers) =>
+    providers.some((provider) => provider.windows?.length > 0)
+        ? "showing last known usage"
+        : "no usage known yet";
+
 /** What a provider with no windows says. */
 function Silent({ status, refreshable = false, refreshing = false }) {
     if (status === "no-data") {
@@ -103,8 +119,8 @@ function Silent({ status, refreshable = false, refreshing = false }) {
             refreshable && refreshing
                 ? "Checking latest usage…"
                 : refreshable
-                  ? "No usage yet. Refresh or send a message to check."
-                  : "No usage yet. It updates after the next request.";
+                  ? "No usage yet. Refresh or send a message."
+                  : "No usage yet. Updates after next request.";
 
         return html`<p class="usage-note">
             <${Icon} path=${USAGE_ICONS.dash} size=${12} />
@@ -114,10 +130,7 @@ function Silent({ status, refreshable = false, refreshing = false }) {
 
     return html`<p class="usage-note">
         <${Icon} path=${USAGE_ICONS.slash} size=${12} />
-        <span>
-            This provider does not report usage.
-            <small>Its responses carry no limits, so there is nothing to read.</small>
-        </span>
+        <span>This provider does not report usage.</span>
     </p>`;
 }
 
@@ -223,9 +236,8 @@ function Row({ view, now, open, onToggle, refreshing = false }) {
             </span>
             <${Icon} name="chevron" size=${12} class="usage-chevron" />
         </button>
-        ${
-            open &&
-            html`<div
+        <${Collapse} open=${open} ms=${150} animateOnMount=${false}>
+            ${() => html`<div
                 class="usage-row-body"
                 id=${body}
                 role="group"
@@ -238,8 +250,8 @@ function Row({ view, now, open, onToggle, refreshing = false }) {
                     </div>`
                 }
                 <${Windows} view=${view} now=${now} refreshing=${refreshing} />
-            </div>`
-        }
+            </div>`}
+        <//>
     </div>`;
 }
 
@@ -327,16 +339,16 @@ function Panel({ onClose }) {
                 );
 
                 setRefreshNote(
-                    refreshed.length > 0
-                        ? `Couldn’t refresh ${names.join(", ")} · showing last known usage`
-                        : `Couldn’t check ${names.join(", ")} · showing last known usage`,
+                    `Couldn’t ${refreshed.length > 0 ? "refresh" : "check"} ${names.join(", ")} · ${fallback(providers)}`,
                 );
             } else if (explicit && refreshed.length === 0 && cooldownMs > 0) {
                 setRefreshNote("cooldown");
             }
         } catch {
             if (alive.current) {
-                setRefreshNote("Couldn’t check right now · showing last known usage");
+                setRefreshNote(
+                    `Couldn’t check right now · ${fallback(store.state.usage?.providers ?? [])}`,
+                );
             }
         } finally {
             if (alive.current) {
@@ -380,12 +392,12 @@ function Panel({ onClose }) {
     const subtitle = refreshing
         ? "Checking latest usage…"
         : refreshNote === "cooldown"
-          ? cooldownText || "From each provider’s last response, or checked on demand."
+          ? cooldownText
           : refreshNote !== ""
             ? refreshNote
             : canRefresh
-              ? "From each provider’s last response, or checked on demand."
-              : "From each provider’s last response. Sends nothing.";
+              ? ""
+              : "From last response · sends no requests.";
     const refreshTitle =
         cooldownLeft > 0 ? `Refresh usage (ready in ${inWords(cooldownLeft)})` : "Refresh usage";
 
@@ -393,7 +405,7 @@ function Panel({ onClose }) {
             <div class="grip" aria-hidden="true"></div>
             <div class="usage-head-text">
                 <h2 id="usage-title">Usage</h2>
-                <p>${subtitle}</p>
+                ${subtitle && html`<p>${subtitle}</p>`}
             </div>
             <div class="usage-head-actions">
                 ${
@@ -471,9 +483,8 @@ function Panel({ onClose }) {
                                     </span>
                                     <${Icon} name="chevron" size=${12} class="usage-chevron" />
                                 </button>
-                                ${
-                                    groupOpen &&
-                                    html`<div class="usage-fold-list" id="usage-fold-list">
+                                <${Collapse} open=${groupOpen} ms=${160} animateOnMount=${false}>
+                                    ${() => html`<div class="usage-fold-list" id="usage-fold-list">
                                         ${none.map(
                                             (view) => html`<${Row}
                                                 key=${view.provider.id}
@@ -484,8 +495,8 @@ function Panel({ onClose }) {
                                                 refreshing=${refreshing}
                                             />`,
                                         )}
-                                    </div>`
-                                }
+                                    </div>`}
+                                <//>
                             </div>`
                         }
                         ${
@@ -508,7 +519,6 @@ function Panel({ onClose }) {
         <footer class="usage-foot">
             <button class="usage-foot-link" onClick=${() => openSheet({ type: "providers" })}>
                 <span>Menu → Providers</span>
-                <span class="usage-hint">Sign in, sign out, add</span>
                 <${Icon} name="chevron" size=${12} />
             </button>
         </footer>`;
@@ -517,21 +527,32 @@ function Panel({ onClose }) {
 /** The sheet: a popover above the status line, a bottom sheet on a phone. */
 export function UsageSheet() {
     const from = store.state.sheet?.from;
+    const info = useContext(SheetInfo);
     const box = useRef(null);
     const phone = BOTTOM_SHEETS.matches;
     const [anchor, setAnchor] = useState(() => (phone ? null : usageAnchor()));
 
     // Times are read as it draws: ages and countdowns move on each minute.
     useMinute();
+    useLayerViewport(box);
     useDragToClose(box, { dir: "down", onClose: closeSheet, enabled: phone });
     useEffect(() => {
         const place = () => setAnchor(BOTTOM_SHEETS.matches ? null : usageAnchor());
 
         const onKey = (event) => {
-            if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) {
+            if (
+                event.key !== "Escape" ||
+                event.isComposing ||
+                event.keyCode === 229 ||
+                event.defaultPrevented ||
+                store.state.launcher ||
+                store.state.auth ||
+                info?.closing
+            ) {
                 return;
             }
 
+            event.preventDefault();
             closeSheet();
 
             // The item it came from takes the focus back, even where a click does not focus a button.
@@ -545,15 +566,18 @@ export function UsageSheet() {
         addEventListener("resize", place);
         visualViewport?.addEventListener("resize", place);
         addEventListener("keydown", onKey);
+
         // Keys go to the panel, not the message box behind it; a phone's keyboard stays down.
-        box.current?.focus({ preventScroll: true });
+        if (!info?.closing) {
+            box.current?.focus({ preventScroll: true });
+        }
 
         return () => {
             removeEventListener("resize", place);
             visualViewport?.removeEventListener("resize", place);
             removeEventListener("keydown", onKey);
         };
-    }, []);
+    }, [info?.closing, from]);
 
     const panel = html`<${Panel} onClose=${closeSheet} />`;
 
@@ -568,6 +592,7 @@ export function UsageSheet() {
                 class="sheet usage-sheet"
                 data-part="sheet usage-panel"
                 data-sheet="usage"
+                data-state=${info?.closing ? "closing" : undefined}
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="usage-title"
@@ -584,6 +609,7 @@ export function UsageSheet() {
             class=${`pop-menu usage-pop ${anchor ? "" : "free"}`}
             data-part="usage-panel"
             data-sheet="usage"
+            data-state=${info?.closing ? "closing" : undefined}
             style=${
                 anchor
                     ? `left:${anchor.left}px;bottom:${anchor.bottom}px;width:${anchor.width}px;max-height:${anchor.height}px`
