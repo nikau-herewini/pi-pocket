@@ -153,6 +153,8 @@ test(
         });
         const browsers = new Browsers({
             dataDir: mkdtempSync(join(root, "model-preview-ui-")),
+            // The headless CI runner has no GPU. Use software WebGL for this test only.
+            args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
             load: async () => undefined,
             save: () => {},
         });
