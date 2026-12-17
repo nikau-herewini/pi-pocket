@@ -147,7 +147,7 @@ before(async () => {
             const text = lastText(context as never).text;
 
             if (text === "switch me") {
-                if (model.id === "faux-1") {
+                if (model.id === "faux-native") {
                     throw new Error("529 overloaded_error");
                 }
 
@@ -261,6 +261,10 @@ test(
         const id = await newSession(app);
         const button = '[data-part="live-switch-model"]';
 
+        // Put the cooldown on a model that the other tests in this app do not use.
+        await app.commands.configure(id, owner(app), {
+            model: { provider: "faux", modelId: "faux-native" },
+        });
         await fresh();
         await goTo(id);
         await app.commands.submit(id, owner(app), {
@@ -294,7 +298,7 @@ test(
             return JSON.stringify([...document.querySelectorAll('.pop-menu-row[data-limited]')]
                 .map(row => row.title.split(' · ')[0]));
         `),
-            ["faux/faux-1"],
+            ["faux/faux-native"],
         );
         assert.ok(app.limits.waitFor(Number(id)), "opening the picker does not end the wait");
         await tap('.pop-menu-row[title^="faux/faux-2 ·"]');
@@ -673,7 +677,7 @@ test(
             await until(
                 async () => (await readState("stream")).text.includes("StreamBegin."),
                 "stream",
-                15_000,
+                5000,
             );
             await tap(".changes-button");
             let snap = { diff: "", busy: false, text: "" };
