@@ -97,6 +97,13 @@ Every folder that matters is a bind mount, so it stays outside the container and
 | `PI_POCKET_PI_DIR`     | `./data/pi`         | `/home/node/.pi`   | Pi's `agent/` folder: `auth.json`, `settings.json`, skills, prompts, trust, sessions, packages    |
 | `PI_POCKET_WORKSPACE`  | `./data/workspace`  | `/workspace`       | The projects Pi works on, and where new sessions start                                            |
 
+**Worktrees across bind mounts.** New Pocket-managed worktrees reuse `/data/worktrees` when `/data` and `/workspace` are on the same filesystem, or otherwise look for a private sibling root beside the repository on the project's mount (never silently falling back to another drive). If `/workspace` is a separate mount whose parent inside the container is not writable or should stay clean, do both of the following:
+
+1. Add an explicit writable bind mount in [`docker-compose.yml`](../docker-compose.yml) under `volumes:` (for example `- /path/on/host/worktrees:/worktrees`). Compose does not add a default worktrees mount or derive a host mount from an environment value.
+2. Set `PI_POCKET_WORKTREES_DIR=/worktrees` in `.env` or the shell. This is the **container** path, not the host path. Compose passes the value to Pi Pocket. Add the new host folder to your backups.
+
+Leave `PI_POCKET_WORKTREES_DIR` unset to preserve default placement with no extra mount. Existing worktrees stay where they were created (no automatic migration), and unmounted drives show as unavailable in Worktree inventory.
+
 The mounts are nested on purpose: `extensions`, `themes`, `pi`, and `workspace` are separate host folders under `./data`, even though the app reads them inside `/data` or `/home/node`. Dropping a `.ts` file into `./data/extensions` makes it appear in Menu → Extensions, off until the owner turns it on. The gallery's **Install** writes there too.
 
 Pi's sign-ins live in `./data/pi/agent/auth.json`, not in Pi Pocket's database. Keeping that folder means a fresh database reuses the same sign-ins, and a Pi CLI on the host can share it (`PI_CODING_AGENT_DIR=/absolute/path/to/data/pi/agent`).

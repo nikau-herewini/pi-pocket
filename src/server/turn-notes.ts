@@ -11,10 +11,12 @@ import {
     LiveDoc,
     type InputSubmissionDraft,
     type SubmissionId,
+    type Tx,
 } from "@earendil-works/pi-durable";
 import type { PocketApp } from "./app.ts";
 import { TURN_NOTE_ENTRY, type TurnNoteData } from "./entry-format.ts";
 import { describe } from "./errors.ts";
+import { afterStops } from "./resend.ts";
 
 export type Turn = {
     readonly conversationId: number;
@@ -50,6 +52,10 @@ export class TurnNotes {
         this.#app = app;
     }
 
+    get hasAnnotators(): boolean {
+        return this.#annotators.length > 0;
+    }
+
     add(name: string, annotate: TurnAnnotator): () => void {
         if (typeof name !== "string" || !NAME.test(name)) {
             throw new Error(
@@ -80,6 +86,8 @@ export class TurnNotes {
         draft: InputSubmissionDraft & { requestId: string },
         turn: Omit<Turn, "signal" | "previousActivityAt" | "conversationId">,
         context: Context,
+        checkAdmission: () => void,
+        checkPolicy?: (tx: Tx) => Promise<void>,
     ): Promise<SubmissionId | undefined> {
         if (this.#annotators.length === 0) {
             return undefined;
@@ -97,41 +105,55 @@ export class TurnNotes {
             return undefined;
         }
 
-        return this.#app.harness.commit(async (tx) => {
-            // A retry of the request finds its first submission: no second input, and no second note.
-            const known = await tx.submissionByRequest(id, draft.requestId);
+        // A Stop that started while the annotators worked: the message, with these notes, goes in after it
+        // (`RunQueue.gate`), and no annotator is asked again.
+        return afterStops(
+            () =>
+                this.#app.harness.commit(async (tx) => {
+                    // A retry of the request finds its first submission: no second input, and no second note.
+                    const known = await tx.submissionByRequest(id, draft.requestId);
 
-            if (known !== undefined) {
-                return known.id;
-            }
+                    if (known !== undefined) {
+                        return known.id;
+                    }
 
-            // Read before the admission: it places the input now only when no run works and nothing waits.
-            const idle =
-                (await tx.doc(LiveDoc, id)).run === undefined &&
-                (await tx.doc(InboxDoc, id)).items.length === 0;
-            const submissionId = await conversation.submit(tx, draft);
+                    // Read before the admission: it places the input now only when no run works and nothing waits.
+                    const idle =
+                        (await tx.doc(LiveDoc, id)).run === undefined &&
+                        (await tx.doc(InboxDoc, id)).items.length === 0;
 
-            if (idle && (await tx.doc(LiveDoc, id)).run?.inputs.includes(submissionId) === true) {
-                // The time of this commit, as the input's own: Durable stamps it here too.
-                const timestamp = this.#app.now();
+                    await checkPolicy?.(tx);
+                    checkAdmission();
+                    const submissionId = await conversation.admit(tx, draft);
 
-                for (const note of notes) {
-                    await tx.appendEntry(id, {
-                        kind: TURN_NOTE_ENTRY,
-                        data: note,
-                        model: [
-                            {
-                                role: "user",
-                                content: [{ type: "text", text: modelText(note) }],
-                                timestamp,
-                            },
-                        ],
-                    });
-                }
-            }
+                    if (
+                        idle &&
+                        (await tx.doc(LiveDoc, id)).run?.inputs.includes(submissionId) === true
+                    ) {
+                        // The time of this commit, as the input's own: Durable stamps it here too.
+                        const timestamp = this.#app.now();
 
-            return submissionId;
-        }, context);
+                        for (const note of notes) {
+                            await tx.appendEntry(id, {
+                                kind: TURN_NOTE_ENTRY,
+                                data: note,
+                                model: [
+                                    {
+                                        role: "user",
+                                        content: [{ type: "text", text: modelText(note) }],
+                                        timestamp,
+                                    },
+                                ],
+                            });
+                        }
+                    }
+
+                    checkAdmission();
+
+                    return submissionId;
+                }, context),
+            context,
+        );
     }
 
     async #idle(id: ConversationId, context: Context): Promise<boolean> {

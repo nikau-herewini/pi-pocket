@@ -471,13 +471,27 @@ export function createSystemWidgets(env) {
             }
             ${
                 canEdit &&
+                link === null &&
+                html`<button
+                    type="button"
+                    class="icon-button dsy-part-pick"
+                    title="Link to a token"
+                    aria-label=${`Link ${label} to a token`}
+                    onClick=${() => env.pickPart(token.name, mode, { layer: at, key, type })}
+                >
+                    <${Ico} name="link" size=${15} />
+                </button>`
+            }
+            ${
+                canEdit &&
+                link !== null &&
                 html`<div class="dsy-part-actions">
                     <button
                         type="button"
                         class="dsn-link"
                         onClick=${() => env.pickPart(token.name, mode, { layer: at, key, type })}
                     >
-                        ${link === null ? "Link to a token" : "Change"}
+                        Change
                     </button>
                     ${
                         now &&
@@ -665,11 +679,8 @@ export function createSystemWidgets(env) {
             ${
                 inherited
                     ? html`<span class="dsy-inherit-tag"
-                              ><${Ico} name="link" size=${12} />${`Inherited from ${base}`}</span
-                          >
-                          <span class="muted small"
-                              >${`Change it to give ${modeTitle(mode)} a value of its own.`}</span
-                          >`
+                          ><${Ico} name="link" size=${12} />${`Inherited from ${base}`}</span
+                      >`
                     : html`<span class="dsy-inherit-tag own"
                               >${modeTitle(mode)} sets this itself</span
                           >
@@ -776,8 +787,7 @@ export function createSystemWidgets(env) {
                 !EDITABLE.has(token.type) &&
                 html`<div class="dsy-askpi">
                     <span class="muted small">
-                        This kind of token is made of parts that link to other tokens. Change the
-                        tokens it uses, or ask Pi to change it.
+                        Composite token: edit its linked tokens or ask Pi.
                     </span>
                     ${
                         canEdit &&

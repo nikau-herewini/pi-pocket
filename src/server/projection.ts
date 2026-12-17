@@ -14,6 +14,7 @@ import {
     type FromPiData,
     NOTE_ENTRY,
     TURN_NOTE_ENTRY,
+    UPLOAD_INPUT,
     type TurnNoteData,
     SHELL_ENTRY,
     type ShellData,
@@ -92,7 +93,7 @@ export type ClientEntry =
     | { id: number; kind: "fromPi"; title: string; file: string }
     | { id: number; kind: "other"; entryKind: string };
 
-/** Entry kinds that show as transcript rows: a tool's result shows in its call's card. As `isRow` in `web/store.js`. */
+/** Entry kinds that show as transcript rows: a tool's result shows in its call's card. As `isRow` in `web/actions.js`. */
 const ROW_KINDS = new Set([
     "user",
     "assistant",
@@ -461,6 +462,56 @@ function projectDetails(details: unknown, full: boolean): unknown {
         };
     }
 
+    // Keep compact recall source pills when a large search/read details payload exceeds 4 KB.
+    if (record.kind === "transcript_search" && Array.isArray(record.hits)) {
+        return {
+            kind: "transcript_search",
+            query: record.query,
+            mode: record.mode,
+            role: record.role,
+            totalHits: record.totalHits,
+            ...(record.truncated === true ? { truncated: true } : {}),
+            ...(typeof record.nextBeforeEntryId === "number"
+                ? { nextBeforeEntryId: record.nextBeforeEntryId }
+                : {}),
+            ...(typeof record.snapshotEntryId === "number"
+                ? { snapshotEntryId: record.snapshotEntryId }
+                : {}),
+            ...(record.indexingInProgress === true ? { indexingInProgress: true } : {}),
+            ...(record.limitExceeded === true ? { limitExceeded: true } : {}),
+            ...(typeof record.limitReason === "string" ? { limitReason: record.limitReason } : {}),
+            ...(record.providerWithheld === true ? { providerWithheld: true } : {}),
+            hits: (record.hits as Record<string, unknown>[]).map((hit) => ({
+                entryId: hit.entryId,
+                role: hit.role,
+                ...(typeof hit.toolName === "string" ? { toolName: hit.toolName } : {}),
+                ...(typeof hit.at === "number" ? { at: hit.at } : {}),
+                snippet: typeof hit.snippet === "string" ? clip(hit.snippet, 80).text : "",
+                ...(hit.clipped === true ? { clipped: true } : {}),
+            })),
+        };
+    }
+
+    if (record.kind === "transcript_read" && Array.isArray(record.entries)) {
+        return {
+            kind: "transcript_read",
+            targetEntryId: record.targetEntryId,
+            ...(record.hasMore === true ? { hasMore: true } : {}),
+            ...(typeof record.nextOffset === "number" ? { nextOffset: record.nextOffset } : {}),
+            ...(record.incomplete === true ? { incomplete: true } : {}),
+            ...(record.limitExceeded === true ? { limitExceeded: true } : {}),
+            ...(typeof record.limitReason === "string" ? { limitReason: record.limitReason } : {}),
+            entries: (record.entries as Record<string, unknown>[]).map((entry) => ({
+                entryId: entry.entryId,
+                role: entry.role,
+                ...(typeof entry.toolName === "string" ? { toolName: entry.toolName } : {}),
+                ...(typeof entry.at === "number" ? { at: entry.at } : {}),
+                ...(entry.isTarget === true ? { isTarget: true } : {}),
+                ...(entry.clipped === true ? { clipped: true } : {}),
+            })),
+        };
+    }
+
     return undefined;
 }
 
@@ -559,6 +610,8 @@ export function projectEntry(
     const presentations = options?.presentations;
 
     switch (entry.kind) {
+        case UPLOAD_INPUT:
+
         case "pi.user": {
             const pieces = userPieces(message);
             const spec =
@@ -1043,6 +1096,8 @@ export type PeekLine =
 export const PEEK_LINES = 8;
 const PEEK_TEXT = 200;
 const PEEK_ARG = 300;
+// Room for the app's wrapper, which the tile takes off (`messageGist`) before it cuts to `PEEK_TEXT`.
+const PEEK_MESSAGE = 2000;
 
 /** A tool call's arguments for a peek line: short scalars only, which is all a one-line description needs. */
 function peekArgs(args: Record<string, unknown>): Record<string, string | number | boolean> {
@@ -1117,7 +1172,7 @@ export function peekLines(
                     break;
                 }
 
-                const text = snippet(entryText(entry), PEEK_TEXT);
+                const text = entryText(entry).trim().slice(0, PEEK_MESSAGE);
 
                 if (text !== "" || entry.images > 0 || (entry.files?.length ?? 0) > 0) {
                     lines.push({

@@ -70,17 +70,25 @@ function clone({ url, name, worktree, fromList }) {
 
 export function CloneSheet({ fromList = false, worktree: worktreeAtFirst = false }) {
     const { server } = store.state;
+    const worktreesEnabled = server?.worktreesEnabled !== false;
     const root = server?.cloneDir ?? "/workspace";
     const busy = job !== null && job.error === null;
     const [url, setUrl] = useState(job?.url ?? "");
     // The name follows the address until someone types one.
     const [name, setName] = useState(job?.name ?? "");
     const [named, setNamed] = useState(Boolean(job?.name));
-    const [worktree, setWorktree] = useState(job?.worktree ?? worktreeAtFirst);
+    const [worktree, setWorktree] = useState(
+        job?.worktree ?? (worktreesEnabled && worktreeAtFirst),
+    );
     const input = useRef(null);
     const folder = named ? name.trim() : repoName(url);
     const where = shortPath(`${root.replace(/\/+$/, "")}/${folder || "…"}`, server?.home);
-    const ready = url.trim() !== "" && folder !== "" && !/[/\\]/.test(folder) && !busy;
+    const ready =
+        url.trim() !== "" &&
+        folder !== "" &&
+        !/[/\\]/.test(folder) &&
+        !busy &&
+        (worktreesEnabled || !worktree);
 
     useEffect(() => {
         if (!busy) {
@@ -148,14 +156,21 @@ export function CloneSheet({ fromList = false, worktree: worktreeAtFirst = false
                     Clones into <span class="mono">${where}</span>
                 </div>
             </div>
-            <label class="check" title="The session gets a branch of its own, apart from the clone">
+            <label
+                class=${`check${!worktreesEnabled && !worktree ? " disabled" : ""}`}
+                title=${
+                    worktreesEnabled
+                        ? "The session gets a branch of its own, apart from the clone"
+                        : "New worktrees are turned off by the owner"
+                }
+            >
                 <input
                     type="checkbox"
                     checked=${worktree}
-                    disabled=${busy}
+                    disabled=${busy || (!worktreesEnabled && !worktree)}
                     onChange=${(event) => setWorktree(event.currentTarget.checked)}
                 />
-                Own git worktree
+                Own git worktree${!worktreesEnabled && html` <span class="muted small">(turned off)</span>`}
             </label>
             ${job?.error && html`<div class="error-box small">${job.error}</div>`}
             ${

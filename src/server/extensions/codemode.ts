@@ -48,13 +48,18 @@ const CHARS_PER_TOKEN = 4;
 const MAX_NESTED_CHARS = 1_000_000;
 const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 const MAX_NESTED_IMAGES = 4;
+/** The most tool calls one script makes: one more is refused, and the script goes on. */
+const MAX_SCRIPT_CALLS = 200;
+/** The most approvals (cards for a person) one script's calls ask for: after that, a call that asks is blocked. */
+const MAX_SCRIPT_APPROVALS = 20;
 /** How much of the request the Only listing can take: Pi's default `codemode.inlineBudget`, 3,000 tokens. */
 const INLINE_BUDGET = 3_000 * CHARS_PER_TOKEN;
 /**
  * Declared in Only mode too: tool search loads waiting tools. The cards of `artifact`, `ask`, and `memory` read their
- * call's details, and a script's nested call keeps its details to itself.
+ * call's details, and a script's nested call keeps its details to itself. The same holds for `ui`, whose call also waits
+ * for a person, which a script cannot do.
  */
-const DECLARED = new Set([CODEMODE_TOOL, TOOL_SEARCH_TOOL_NAME, "artifact", "ask", "memory"]);
+const DECLARED = new Set([CODEMODE_TOOL, TOOL_SEARCH_TOOL_NAME, "artifact", "ask", "memory", "ui"]);
 const ONLY_GUIDE = `Your other tools are not declared. Call them only from a codemode script: \`await tools.<name>({ ...args })\`. Where this prompt says to use one of them, call it from a script. Use one script to batch independent calls (Promise.allSettled), chain them, or filter large output.`;
 
 const DESCRIPTION = `Run JavaScript that calls your other tools: raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox, where top-level \`await\` and \`return\` work. No Node, file system, network, or timers.
@@ -104,7 +109,7 @@ function toolHooks(extensions: readonly Extension[]): { before: BeforeTool[]; af
 }
 
 function parked(returned: ToolExecutionResult | ToolPark): returned is ToolPark {
-    return returned.sleep !== undefined || returned.wait !== undefined;
+    return returned.kind !== undefined;
 }
 
 /** A result's text as the model would read it: text parts, then its diagnostics. */
@@ -287,6 +292,9 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                     .details({ calls: calls.map((call) => ({ ...call })) }, context)
                     .catch(() => {});
             let next = 0;
+            // The approvals this script's calls asked for, counted as each asks, while the script runs.
+            let asked = 0;
+            let stopCounting: (() => unknown) | undefined;
 
             /** One call from the script: the steps of a direct call, with its own memos and its own output. */
             const nested = async (
@@ -294,6 +302,13 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                 input: unknown,
                 signal: AbortSignal,
             ): Promise<string> => {
+                // Over a cap, a new call is refused: the script gets the error, and calls under way go on.
+                if (next >= MAX_SCRIPT_CALLS) {
+                    throw new Error(
+                        `This script made ${String(MAX_SCRIPT_CALLS)} tool calls, the most one script can make. Split the work into more scripts.`,
+                    );
+                }
+
                 const n = ++next;
                 const call: ToolCall = {
                     type: "toolCall",
@@ -316,7 +331,14 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                 // A tool's api cannot read the conversation's entries: hooks get them for a model's calls only.
                 const noEntries = (): Promise<never> =>
                     Promise.reject(new Error("A hook cannot read entries in a codemode call"));
-                const hookApi: HookApi = { ...api, memo, entry: noEntries, entries: noEntries };
+                // The nested call's own id, as its tool gets: a hook that keys on the call keys on this one.
+                const hookApi: HookApi = {
+                    ...api,
+                    callId: call.id,
+                    memo,
+                    entry: noEntries,
+                    entries: noEntries,
+                } as HookApi;
                 const check = (value: unknown): JsonObject =>
                     validateToolArguments(tool, {
                         ...call,
@@ -351,6 +373,13 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                             throw new Error(`Tool call blocked: ${decision.block}`);
                         }
 
+                        // A direct call parks until the gate's wake; a script cannot wait for it, so the call does not run.
+                        if (decision?.sleep !== undefined) {
+                            throw new Error(
+                                `Tool call blocked: a hook holds this ${tool.name} call back until later, which a codemode script cannot wait for: call it directly`,
+                            );
+                        }
+
                         if (decision?.arguments !== undefined) {
                             callArgs = decision.arguments;
                         }
@@ -379,6 +408,10 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                         // The script gets text; a nested call's details stay with it.
                         details: async () => {},
                     };
+
+                    // The script may have ended (or timed out) while the hooks ran: a call it no longer waits for
+                    // does not start, as it is reported cancelled.
+                    scope.abortSignal?.throwIfAborted();
                     const returned = await tool.execute(callArgs, toolApi, scope);
 
                     if (parked(returned)) {
@@ -388,8 +421,7 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                                 callArgs,
                                 {
                                     ...toolApi,
-                                    checkpoint:
-                                        returned.sleep?.checkpoint ?? returned.wait?.checkpoint,
+                                    checkpoint: returned.checkpoint,
                                 },
                                 scope,
                             )
@@ -473,11 +505,30 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
             let result: CodemodeResult;
 
             try {
+                // Before each card of this script's calls: past the cap, the request fails and its call is blocked.
+                stopCounting = host.approvals?.gate?.((request) => {
+                    if (
+                        request.conversationId !== api.conversationId ||
+                        request.taskId !== api.taskId ||
+                        !request.callId?.startsWith(`${api.callId}/`)
+                    ) {
+                        return undefined;
+                    }
+
+                    if (asked >= MAX_SCRIPT_APPROVALS) {
+                        return `This script's calls asked for ${String(MAX_SCRIPT_APPROVALS)} approvals, the most one script can ask for. Split the work into more scripts.`;
+                    }
+
+                    asked += 1;
+
+                    return undefined;
+                });
                 result = await sandbox.execute(code, {
                     ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
                     store: stored,
                 });
             } finally {
+                stopCounting?.();
                 await sandbox.close();
             }
 

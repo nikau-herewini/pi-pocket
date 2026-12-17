@@ -2,7 +2,7 @@
 /**
  * Pi Pocket server. Run it through `bin/pi-pocket.js`, which restarts it when the app asks to (exit code 75).
  *
- *   node bin/pi-pocket.js [--host 127.0.0.1] [--port 8787 | --socket PATH] [--cwd DIR] [--data DIR] [--rotate-token]
+ *   node bin/pi-pocket.js [--host 127.0.0.1] [--port 8787 | --socket PATH] [--cwd DIR] [--data DIR] [--worktrees DIR] [--rotate-token]
  *
  * Under the launcher (PI_POCKET_LAUNCHER=1 with an IPC channel) the server reports `ready` instead of printing its
  * sign-in links, and takes `access` messages that say how other devices reach it (a tunnel's public URL).
@@ -10,10 +10,10 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 // Only types from the app here: its modules load below, after the signal handlers (loading takes a moment).
 import type { AccessInfo, PocketApp } from "./app.ts";
-import { APP_ROOT, dataDir } from "./config.ts";
+import { dataDir } from "./config.ts";
 import type { createHandler } from "./http.ts";
 import {
     claimSocket,
@@ -32,12 +32,14 @@ const CONFIG_ERROR_CODE = 78;
 const launcher = process.env.PI_POCKET_LAUNCHER === "1" && typeof process.send === "function";
 
 function parseArgs(argv: string[]) {
+    const envWorktrees = process.env.PI_POCKET_WORKTREES_DIR?.trim();
     const options = {
         host: process.env.PI_POCKET_HOST ?? "127.0.0.1",
         port: Number(process.env.PI_POCKET_PORT ?? 8787),
         socket: process.env.PI_POCKET_SOCKET as string | undefined,
         cwd: process.cwd(),
         data: dataDir(),
+        worktreesDir: envWorktrees ? resolve(envWorktrees) : undefined,
         rotateToken: false,
         keepAliveSeconds: Number(process.env.PI_POCKET_KEEPALIVE_SECONDS?.trim() || 5),
     };
@@ -68,11 +70,19 @@ function parseArgs(argv: string[]) {
             options.cwd = resolve(value());
         } else if (arg === "--data") {
             options.data = resolve(value());
+        } else if (arg === "--worktrees") {
+            const dir = value().trim();
+
+            if (dir === "") {
+                throw new Error("--worktrees needs a folder path");
+            }
+
+            options.worktreesDir = resolve(dir);
         } else if (arg === "--rotate-token") {
             options.rotateToken = true;
         } else if (arg === "--help" || arg === "-h") {
             console.log(
-                "pi-pocket [--host 127.0.0.1] [--port 8787 | --socket PATH] [--cwd DIR] [--data DIR] [--rotate-token]",
+                "pi-pocket [--host 127.0.0.1] [--port 8787 | --socket PATH] [--cwd DIR] [--data DIR] [--worktrees DIR] [--rotate-token]",
             );
             process.exit(0);
         } else {
@@ -116,8 +126,6 @@ const STOP_LIMIT_MS = 10_000;
 
 let app: PocketApp | undefined;
 
-let stopWatching = () => {};
-
 let stopping = false;
 /** A stop asked for while starting, done once the start finishes. */
 let stopWhenStarted: number | undefined;
@@ -134,7 +142,6 @@ const stop = async (code: number) => {
     }
 
     stopping = true;
-    stopWatching();
     // Closing also removes the socket file (`--socket`): Node unlinks the path it listened on.
     server.close();
     server.closeAllConnections();
@@ -147,6 +154,24 @@ const stop = async (code: number) => {
         await Promise.race([app.close(), limit]);
     } catch (error) {
         console.error("Close failed:", error);
+    }
+
+    if (launcher && process.connected && process.send !== undefined) {
+        // Give the launcher the intended code before process.exit can block. Do not wait on broken IPC.
+        await new Promise<void>((resolve) => {
+            const fallback = setTimeout(resolve, 250);
+
+            const done = () => {
+                clearTimeout(fallback);
+                resolve();
+            };
+
+            try {
+                process.send?.({ type: "stopping", code }, done);
+            } catch {
+                done();
+            }
+        });
     }
 
     process.exit(code);
@@ -240,21 +265,21 @@ try {
 
 server.on("error", (error) => console.error("Server error:", error));
 
-const [{ PocketApp: App }, { createHandler: makeHandler }, { watchTree }] = await Promise.all([
+const [{ PocketApp: App }, { createHandler: makeHandler }] = await Promise.all([
     import("./app.ts"),
     import("./http.ts"),
-    import("./reload.ts"),
 ]);
 const opened = await App.open({
     dataDir: options.data,
     defaultCwd: options.cwd,
+    ...(options.worktreesDir === undefined ? {} : { worktreesDir: options.worktreesDir }),
     supervised: process.env.PI_POCKET_SUPERVISED === "1",
+    rotateOwnerToken: options.rotateToken,
 });
 
 app = opened;
 
 if (options.rotateToken) {
-    opened.config.rotateOwnerToken();
     console.log("Rotated the owner token; old owner links no longer work.");
 }
 
@@ -266,18 +291,8 @@ handle = makeHandler({
             : { socket: options.socket },
     restart: () => void stop(RESTART_CODE),
 });
-stopWatching = (() => {
-    const stops = [watchTree(join(APP_ROOT, "web"), (file) => opened.reloadClients(file))];
-
-    opened.loader.watch();
-    opened.themes.watch();
-
-    return () => {
-        for (const each of stops) {
-            each();
-        }
-    };
-})();
+// Start the live-edit watchers once the server serves.
+opened.watchLiveFiles();
 
 const token = encodeURIComponent(opened.config.ownerToken);
 

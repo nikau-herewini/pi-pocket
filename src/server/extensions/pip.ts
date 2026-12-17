@@ -18,10 +18,21 @@ import {
     wrapTool,
 } from "@earendil-works/pi-durable";
 import type { PrWatch, RepoEvent, Schedule } from "../docs.ts";
+import { classifierFor, type ClassifyRequest } from "../classify.ts";
+import { classifyFor } from "../classifier-activity.ts";
+import type { ClassifierScoreAnswer } from "@earendil-works/pi-ai";
 import { quoted } from "../fence.ts";
-import type { PocketHost } from "../host.ts";
+import type { ExtensionWeb, PocketHost } from "../host.ts";
 import { withoutInline } from "./artifacts.ts";
-import { ago, PIP_EXTENSION, PIP_NAME, REPORT_HEAD, SESSION_CLOSE, SESSION_OPEN } from "../pip.ts";
+import {
+    ago,
+    PIP_EXTENSION,
+    PIP_NAME,
+    type PipSession,
+    REPORT_HEAD,
+    SESSION_CLOSE,
+    SESSION_OPEN,
+} from "../pip.ts";
 import { snippet } from "../projection.ts";
 import type { RepoWatchView } from "../repo-watches.ts";
 import { endedText } from "../watches.ts";
@@ -29,6 +40,78 @@ import { describeMoment, describeRepeat, WHEN_HELP } from "../when.ts";
 import { literal } from "../tool-schema.ts";
 
 const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
+
+/** How many of a query's matches the classifier ranks; the rest keep today's order behind them. */
+const RANKED = 8;
+/** How long the one ranking call may take; past it, the list keeps today's order. */
+const RANK_TIMEOUT_MS = 5_000;
+
+/**
+ * One classifier call ranks a query's top matches, so what the words are about comes first in what PiP reads. Each
+ * shortlisted session gets one score question in the single call; any failure keeps today's (newest first) order.
+ */
+export async function rankSessions(
+    classify: PocketHost["classify"],
+    model: string,
+    query: string,
+    sessions: PipSession[],
+): Promise<PipSession[]> {
+    if (sessions.length < 2) {
+        return sessions;
+    }
+
+    const shortlist = sessions.slice(0, RANKED);
+    const answers = await classifyFor(
+        classify,
+        "pip-search",
+        {
+            model,
+            state: {
+                query,
+                sessions: shortlist.map((session) => ({
+                    id: session.id,
+                    title: session.title,
+                    state: session.state,
+                    folder: session.folder,
+                    ...(session.branch === undefined ? {} : { branch: session.branch }),
+                })),
+            },
+            questions: Object.fromEntries(
+                shortlist.map((session, at) => [
+                    `s${String(at)}`,
+                    {
+                        type: "score" as const,
+                        instructions: `How well does the session with id ${String(session.id)} in state.sessions match the words in state.query?`,
+                        criteria: [
+                            "It is not what the words are about.",
+                            "It is related to the words.",
+                            "It is what the words are about.",
+                        ],
+                    },
+                ]),
+            ) as ClassifyRequest["questions"],
+        },
+        RANK_TIMEOUT_MS,
+    );
+
+    // No answer, or one without a score for every shortlisted session: today's order stands.
+    const scores = shortlist.map((_session, at) => answers?.[`s${String(at)}`]);
+
+    if (scores.some((answer) => answer?.type !== "score")) {
+        return sessions;
+    }
+
+    const ranked = shortlist
+        .map((session, at) => ({
+            session,
+            score: (scores[at] as ClassifierScoreAnswer).score,
+        }))
+        // A stable sort: sessions the classifier scores alike keep today's order between them.
+        .sort((one, two) => two.score - one.score)
+        .map((each) => each.session);
+
+    return [...ranked, ...sessions.slice(RANKED)];
+}
 
 /**
  * The owner's standing instructions for PiP, from `pip.md` in the data folder, read again when the file changes;
@@ -79,6 +162,7 @@ function preamble(name: string): string {
 
 ${name} reaches you from a small panel over whatever they are doing, often on a phone, and relies on you: be dependable before fast. So:
 - Be brief: a sentence or a short list. Lead with the answer. No headings, no preamble.
+- Acknowledge first. When a request needs your tools, begin with one short sentence that says what you will do now, then call the tools in the same turn. ${name} must never wait in silence while you work. When you can answer at once from what you know, just answer. After the tools, say what actually happened.
 - Link every session you mention as [its title](/s/ID), so it opens with a tap.
 - For hands-on work, use session_start with a clear, self-contained task, or find a suitable session with sessions, read it with session_read, then use session_send. Starting or sending a task gets a report back by default; tell your person what actually happened, not just what you intend to do.
 - Check before you act: before you message, stop, archive, follow, redo, or reschedule anything in a session, read it as it is now (session_read) and do only what it needs. Never send one message to several sessions without checking each.
@@ -181,9 +265,35 @@ function scheduleLine(item: Schedule): string {
     return `${item.id}: ${when} · ${quoted(item.text, 200)}`;
 }
 
-export default function createPip(host: PocketHost) {
+export default function createPip(host: PocketHost, web?: ExtensionWeb) {
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const instructions = ownerInstructions(host);
+
+    // With the web part come the module's settings: whether one classifier call ranks a query's session matches.
+    if (web !== undefined) {
+        web.settings([
+            {
+                name: "rankSessions",
+                label: "Rank query matches",
+                description:
+                    "Ranks top session search results by relevance. Sends the query and up to 8 session titles, folders, and branches to the classifier provider.",
+                type: "boolean",
+                default: false,
+            },
+            {
+                name: "classifyModel",
+                label: "Classify model",
+                description: "provider/modelId. Empty uses the Providers classifier.",
+                type: "text",
+                default: "",
+            },
+        ]);
+    }
+
+    /** Whether one classifier call ranks a query's matches: the setting, off without a web part. */
+    const rankingOn = () => web?.setting("rankSessions") === true;
+
+    const classifyModel = () => classifierFor(host, web?.setting("classifyModel"));
 
     // A session's state after a tool acted on it, so PiP sees what it did; nothing on a server older than that.
     const now = async (api: { conversationId: ConversationId }, session: number) => {
@@ -224,7 +334,27 @@ export default function createPip(host: PocketHost) {
         replay: "safe",
         execute: async (args, api) => {
             const found = host.pip.sessions(api.conversationId, args);
-            const lines = found.sessions.map(sessionLine);
+            let listed = found.sessions;
+            const words = (args.query ?? "").trim();
+
+            // With a query, one classifier call (a setting, off by default) ranks the top matches, so what the words
+            // are about comes first in what PiP reads. Any failure keeps today's newest-first order.
+            const model = classifyModel();
+
+            if (
+                words !== "" &&
+                rankingOn() &&
+                model !== undefined &&
+                typeof host.classify === "function"
+            ) {
+                try {
+                    listed = await rankSessions(host.classify, model, words, listed);
+                } catch {
+                    // A model spec that is wrong, or a provider that refused: today's order.
+                }
+            }
+
+            const lines = listed.map(sessionLine);
 
             if (found.more > 0) {
                 lines.push(`… and ${String(found.more)} more`);
@@ -487,7 +617,7 @@ export default function createPip(host: PocketHost) {
             { open: true },
         ),
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             if (args.action === "list") {
                 const items = await host.pip.schedules(api.conversationId, args.session);
 
@@ -515,12 +645,15 @@ export default function createPip(host: PocketHost) {
                 throw new Error("add needs when and message.");
             }
 
+            // A stopped call saves no schedule: checked now, and again by the commit, which takes the call's context.
+            context.abortSignal?.throwIfAborted();
             const added = await host.pip.schedule(
                 api.conversationId,
                 args.session,
                 args.when,
                 args.message,
                 key(api),
+                context,
             );
 
             return reply(
@@ -621,7 +754,7 @@ export default function createPip(host: PocketHost) {
         // Safe to run again: an add finds the watch this very call made, list only reads, and removing one that is gone
         // changes nothing.
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             if (args.action === "list") {
                 const watches = await host.pip.repoWatches(api.conversationId);
 
@@ -661,6 +794,8 @@ export default function createPip(host: PocketHost) {
                 );
             }
 
+            // A stopped call saves no watch: checked now, and again by the commit, which takes the call's context.
+            context.abortSignal?.throwIfAborted();
             const added = await host.pip.addRepoWatch(
                 api.conversationId,
                 {
@@ -673,6 +808,7 @@ export default function createPip(host: PocketHost) {
                     ...(args.to === undefined ? {} : { to: args.to }),
                 },
                 key(api),
+                context,
             );
 
             return reply(
@@ -701,15 +837,18 @@ export default function createPip(host: PocketHost) {
         // Safe to run again: a start finds the watch this very call made, status only reads, and stopping twice is
         // stopping once.
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             const link = `/s/${String(args.session)}`;
 
             if (args.action === "start") {
+                // A stopped call starts no watch: checked now, and again by the commit, which takes the call's context.
+                context.abortSignal?.throwIfAborted();
                 const watch = await host.pip.watchPr(
                     api.conversationId,
                     args.session,
                     args.pr,
                     key(api),
+                    context,
                 );
 
                 return reply(
@@ -758,7 +897,7 @@ export default function createPip(host: PocketHost) {
                 // rather than Pi Durable's, which reads what came from outside as it is.
                 beforeCompact: (compaction, api, context) =>
                     (host as Partial<PocketHost>).pipCompaction === undefined
-                        ? { decline: true }
+                        ? { kind: "decline" }
                         : host.pipCompaction.summarize(compaction, api, context),
             }),
         ],

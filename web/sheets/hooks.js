@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { pipAvailable } from "../pip.js";
 import { api, attempt, closeSheet, navigate, notify, store } from "../store.js";
-import { copyText, formatWhen, html, Sheet } from "../ui.js";
+import { copyText, DESKTOP, focusLost, formatWhen, html, Loader, Sheet } from "../ui.js";
 
 /** A hook's full address: the server's public one when it has one, else the one this browser uses. */
 const addressOf = (base, hook) => `${(base ?? location.origin).replace(/\/$/, "")}${hook.path}`;
@@ -30,9 +30,13 @@ function HookRow({ hook, base, fresh, editable, onSaved, onRemove, onRotate }) {
 
     useEffect(() => {
         if (editing) {
-            field.current?.focus();
+            field.current?.focus({ preventScroll: true });
+
+            if (DESKTOP.matches) {
+                field.current?.closest(".field")?.scrollIntoView({ block: "nearest" });
+            }
         } else if (edited.current) {
-            change.current?.focus();
+            change.current?.focus({ preventScroll: true });
         }
 
         edited.current = editing;
@@ -83,7 +87,22 @@ function HookRow({ hook, base, fresh, editable, onSaved, onRemove, onRotate }) {
         </div>
         ${
             editing
-                ? html`<div class="field">
+                ? html`<div
+                    class="field"
+                    onKeyDown=${(event) => {
+                        // Esc cancels the edit from any control inside it; the sheet closes on the next Esc.
+                        if (
+                            !saving &&
+                            event.key === "Escape" &&
+                            !event.isComposing &&
+                            event.keyCode !== 229
+                        ) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setDraft(null);
+                        }
+                    }}
+                >
                     <div class="label">What Pi should do with each post</div>
                     <textarea
                         aria-label=${`Edit the prompt of ${hook.name}`}
@@ -93,21 +112,8 @@ function HookRow({ hook, base, fresh, editable, onSaved, onRemove, onRotate }) {
                         disabled=${saving}
                         value=${draft}
                         onInput=${(event) => setDraft(event.currentTarget.value)}
-                        onKeyDown=${(event) => {
-                            // Esc cancels the edit, as Cancel does; the sheet closes on the next Esc.
-                            if (
-                                event.key === "Escape" &&
-                                !event.isComposing &&
-                                event.keyCode !== 229
-                            ) {
-                                event.stopPropagation();
-                                setDraft(null);
-                            }
-                        }}
                     ></textarea>
-                    <div class="muted small">
-                        Applies to future posts. Leave empty for the default instructions.
-                    </div>
+                    <div class="muted small">Leave empty for default instructions.</div>
                     <div class="hook-actions">
                         <button
                             class="button small ghost"
@@ -116,7 +122,11 @@ function HookRow({ hook, base, fresh, editable, onSaved, onRemove, onRotate }) {
                         >
                             Cancel
                         </button>
-                        <button class="button small primary" disabled=${saving} onClick=${save}>
+                        <button
+                            class="button small primary"
+                            aria-disabled=${saving ? "true" : undefined}
+                            onClick=${save}
+                        >
                             ${saving ? "Saving…" : "Save"}
                         </button>
                     </div>
@@ -126,7 +136,13 @@ function HookRow({ hook, base, fresh, editable, onSaved, onRemove, onRotate }) {
         ${
             fresh &&
             html`<div class="mono small hook-address">${addressOf(base, hook)}</div>
-                ${hook.signed && html`<div class="mono small hook-address">Secret: ${hook.secret}</div>`}`
+                ${
+                    hook.signed &&
+                    html`<div class="mono small hook-address">Secret: ${hook.secret}</div>
+                        <div class="muted small">
+                            GitHub: Settings → Webhooks → Add webhook (application/json).
+                        </div>`
+                }`
         }
         <div class="hook-actions">
             <span class="muted small grow hook-status">${status}</span>
@@ -211,6 +227,7 @@ export function HooksSheet() {
     const here =
         view.conversation?.kind === "session" && !view.conversation.pip ? view.conversation : null;
     const [list, setList] = useState(null);
+    const [error, setError] = useState(null);
     const [name, setName] = useState("");
     const [instructions, setInstructions] = useState("");
     const [target, setTarget] = useState(here ? "here" : "pip");
@@ -220,7 +237,24 @@ export function HooksSheet() {
     const makingNow = useRef(false);
     const [fresh, setFresh] = useState(null);
     const steer = me?.role !== "viewer";
-    const load = () => attempt(async () => setList(await api("hooks")));
+    const heading = useRef(null);
+    const toHeading = () =>
+        requestAnimationFrame(() => {
+            if (focusLost()) {
+                heading.current?.focus();
+            }
+        });
+
+    const load = async () => {
+        setError(null);
+
+        try {
+            setList(await api("hooks"));
+        } catch (failure) {
+            setError(failure.message ?? "Could not load webhooks.");
+        }
+    };
+
     const targets = [here && ["here", "This session"], pipAvailable() && ["pip", "PiP"]].filter(
         Boolean,
     );
@@ -267,6 +301,7 @@ export function HooksSheet() {
 
             await api(`hooks/${encodeURIComponent(hook.id)}/remove`, {});
             await load();
+            toHeading();
         });
     const rotate = (hook) =>
         attempt(async () => {
@@ -295,6 +330,7 @@ export function HooksSheet() {
 
             await api(`repo-watches/${encodeURIComponent(watch.id)}/remove`, {});
             await load();
+            toHeading();
         });
 
     const setWatchAnyone = (watch, event) => {
@@ -314,10 +350,12 @@ export function HooksSheet() {
         }).finally(load);
     };
 
-    return html`<${Sheet} title="Webhooks and watches" onClose=${closeSheet} wide=${true}>
-        <p class="muted small">
-            Other services (GitHub, a deploy, a monitor) post to a webhook's address, and each post becomes a message to Pi in a session, or to PiP: your instructions, then what came.
-        </p>
+    return html`<${Sheet}
+        title="Webhooks and watches"
+        onClose=${closeSheet}
+        wide=${true}
+        size="list"
+    >
         ${
             steer &&
             targets.length > 0 &&
@@ -362,7 +400,7 @@ export function HooksSheet() {
                         </button>
                     </div>
                     <div class="muted small">
-                        ${github ? "Signed: GitHub gets the address and, separately, a secret; the address alone lets nothing in." : "The secret is in the address: anyone who has it can message Pi as you."}
+                        ${github ? "Signed with a separate secret." : "Secret is in the URL; anyone with it can message Pi as you."}
                     </div>
                 </div>
                 ${
@@ -373,10 +411,10 @@ export function HooksSheet() {
                             checked=${anyone}
                             onChange=${(event) => setAnyone(event.currentTarget.checked)}
                         />
-                        From anyone: issues, PRs, and comments by people outside the repository too
+                        Allow posts from anyone outside the repository
                     </label>
                     <div class="muted small">
-                        ${anyone ? "Strangers' words reach Pi too, fenced as data." : "Off: posts about issues, PRs, and comments by people who cannot write to the repository are dropped (a 202 says so), and their words in other posts are left out. GitHub is asked who can write: gh must be able to push there."}
+                        ${anyone ? "Issues, PRs, and comments from strangers on GitHub can reach Pi." : "Off: only repository writers can trigger this (requires gh push access)."}
                     </div>`
                 }
                 ${
@@ -394,9 +432,6 @@ export function HooksSheet() {
                                 </button>`,
                             )}
                         </div>
-                        <div class="muted small">
-                            ${target === "pip" ? "PiP decides what to do: start a session, message one, or tell you." : `Pi in “${here?.title}” gets each post.`}
-                        </div>
                     </div>`
                 }
                 <button
@@ -408,7 +443,13 @@ export function HooksSheet() {
                 </button>
             </div>`
         }
-        ${list === null && html`<p class="muted">Loading…</p>`}
+        ${
+            error &&
+            html`<div class="error-box small">
+                ${error} <button type="button" class="link" onClick=${load}>Retry</button>
+            </div>`
+        }
+        ${list === null && !error && html`<${Loader} label="Loading webhooks" />`}
         ${
             list?.repoWatches?.length > 0 &&
             html`<div class="group">
@@ -424,7 +465,7 @@ export function HooksSheet() {
                 )}
             </div>`
         }
-        ${list && html`<div class="group-title">Webhooks</div>`}
+        ${list && html`<div class="group-title" tabindex="-1" ref=${heading}>Webhooks</div>`}
         ${list?.hooks.length === 0 && html`<p class="muted">No webhooks yet.</p>`}
         ${list?.hooks.map(
             (hook) => html`<${HookRow}
@@ -446,12 +487,13 @@ export function HooksSheet() {
         )}
         ${
             list &&
-            html`<p class="muted small">
-                Ask PiP to watch a repository, such as “watch acme/api: when CI fails on main, fix it”. It needs no address.
-            </p>
-            <p class="muted small">
-                ${list.base ? "" : `Services post to ${location.origin}, so they must be able to reach it: a tunnel's address works for GitHub. `}For GitHub: the repository's Settings → Webhooks → Add webhook; paste the address as the Payload URL and the secret as the Secret, choose application/json, and pick the events.
-            </p>`
+            html`<p class="muted small">To watch a repository without a webhook URL, ask PiP.</p>
+                ${
+                    !list.base &&
+                    html`<p class="muted small">
+                        Webhook URLs use ${location.origin} and must be reachable externally.
+                    </p>`
+                }`
         }
     <//>`;
 }

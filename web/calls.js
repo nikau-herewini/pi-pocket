@@ -16,6 +16,31 @@ let ownDescription = () => undefined;
 /** Goes up when what extensions describe changes, so that calls drawn before draw again. */
 let ownRevision = 0;
 
+const shown = (value) => (typeof value === "string" ? value : JSON.stringify(value, null, 2));
+
+function argsLine(args) {
+    const named = Object.entries(args ?? {}).filter(
+        ([, value]) => value !== undefined && value !== null && value !== "",
+    );
+
+    if (named.length === 1 && typeof named[0][1] !== "object") {
+        return String(named[0][1]);
+    }
+
+    return named
+        .map(
+            ([name, value]) =>
+                `${name} ${typeof value === "object" ? JSON.stringify(value) : value}`,
+        )
+        .join(" · ");
+}
+
+export function argsText(args) {
+    return Object.entries(args ?? {})
+        .map(([name, value]) => `${name}: ${shown(value)}`)
+        .join("\n");
+}
+
 export function setCallDescriber(describe) {
     ownDescription = describe;
 }
@@ -54,6 +79,33 @@ export function describeCall(call) {
                 subject: args.title ?? args.id ?? "",
                 mono: false,
             };
+
+        case "ui": {
+            const labels = {
+                patch: "Updated card",
+                wait: "Waiting on card",
+                close: "Closed card",
+                a2ui: "Card (A2UI)",
+            };
+            const shows = args.action === undefined || args.action === "show";
+            const replaces = shows && typeof args.id === "string" && args.id !== "";
+
+            return {
+                icon: "▦",
+                label: shows
+                    ? replaces
+                        ? "Replaced card"
+                        : "Showed card"
+                    : (labels[args.action] ?? "Card"),
+                subject:
+                    shows && !replaces
+                        ? typeof args.title === "string"
+                            ? `“${short(args.title, 60)}”`
+                            : ""
+                        : String(args.id ?? ""),
+                mono: false,
+            };
+        }
 
         case "codemode": {
             // The first line that does something: not the options line, a comment, or blank.
@@ -121,6 +173,27 @@ export function describeCall(call) {
                 mono: true,
             };
 
+        case "transcript_search":
+            return {
+                icon: "⌕",
+                label: "Search history",
+                subject: [
+                    args.query ? `“${short(args.query, 60)}”` : "",
+                    args.role && args.role !== "all" ? args.role : "",
+                ]
+                    .filter(Boolean)
+                    .join(" · "),
+                mono: false,
+            };
+
+        case "transcript_read":
+            return {
+                icon: "↩",
+                label: "Read history",
+                subject: args.entryId !== undefined ? `e#${args.entryId}` : "",
+                mono: true,
+            };
+
         default: {
             const own = ownDescription(call.name, args);
 
@@ -131,7 +204,7 @@ export function describeCall(call) {
             return {
                 icon: "⚙",
                 label: call.name,
-                subject: short(JSON.stringify(args), 100),
+                subject: short(argsLine(args), 100),
                 mono: true,
             };
         }

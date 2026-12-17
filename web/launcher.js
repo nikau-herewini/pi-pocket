@@ -16,8 +16,12 @@ import { filesAvailable, toggleFiles } from "./files-panel.js";
 import { useDragToClose } from "./gestures.js";
 import { togglePeeks } from "./peeks.js";
 import { modelRefreshAvailable, refreshModels } from "./model-refresh.js";
+import { assistantEnabled, openAssistant } from "./assistant-mode.js";
+import { shortcutKeys } from "./assistant-shortcut.js";
 import { openPip, pipAvailable } from "./pip.js";
-import { setArchived, toggleBoard } from "./sessions.js";
+import { finishedUnseen } from "./seen.js";
+import { DraftLabel } from "./session-draft.js";
+import { markRead, sessionStatus, setArchived, toggleBoard } from "./sessions.js";
 import { branchAvailable, headLabel } from "./sheets/branch.js";
 import { recentLabels } from "./sheets/folder.js";
 import { galleryAvailable } from "./sheets/gallery.js";
@@ -30,16 +34,18 @@ import {
     canSteer,
     canToggleTurns,
     collab,
+    isUnread,
     navigate,
     notify,
     openSheet,
     scoped,
-    sessionOrder,
+    sessionUnread,
     setUnread,
     signOut,
     openId,
     store,
     workspaceOrder,
+    worktreeReleasedOf,
 } from "./store.js";
 import {
     BASE_LOOK,
@@ -53,10 +59,13 @@ import {
     setPrefs,
     themeIds,
     themeVars,
+    thinkingName,
     togglePin,
+    toggleThinking,
     varsStyle,
 } from "./theme.js";
 import { trustAvailable } from "./trust.js";
+import { moduleDictationAvailable } from "./voice.js";
 import {
     APPLE,
     BOTTOM_SHEETS,
@@ -68,6 +77,7 @@ import {
     scrimPress,
     shortPath,
     timeAgo,
+    useLayerViewport,
 } from "./ui.js";
 
 /** How far a letter that does not begin a word may be from the one before it, in a match that is not contiguous. */
@@ -134,8 +144,19 @@ function actionItems() {
     // While take turns is on, the session's settings are the driver's (as in the menu).
     const driving = !view.turns?.on || view.turns.driver === me?.id;
     const canStart = steer && !scoped();
+    const sessionEntry = session
+        ? store.state.sessions.find((each) => each.id === conversation.id)
+        : null;
+    const hasUnread =
+        Boolean(sessionEntry) &&
+        !sessionEntry.archived &&
+        (isUnread(conversation.id) ||
+            finishedUnseen(sessionEntry) ||
+            (collab() && sessionUnread(sessionEntry)));
     // The folder a session starts in "here": the one the open session works in. Issue #96, reported by @poncardasm.
     const here = view.agent?.cwd ?? conversation?.cwd ?? null;
+    const releasedWorktree = worktreeReleasedOf(conversationId);
+    const released = Boolean(releasedWorktree);
     // As the folder picker names them: folders of one name get their parent's too.
     const favoriteNames = recentLabels(folderFavorites, server?.home);
     const wide = matchMedia("(min-width: 960px)").matches;
@@ -147,7 +168,8 @@ function actionItems() {
             run: () => openSheet({ type: "cwd", mode: "new" }),
         },
         canStart &&
-            here !== null && {
+            here !== null &&
+            !released && {
                 label: "New session here",
                 detail: shortPath(here, server?.home),
                 keywords: "in this folder",
@@ -179,7 +201,8 @@ function actionItems() {
         },
         {
             label: "Appearance",
-            detail: "theme, colors, tiling, motion, text size, thinking, reply speed",
+            detail: "theme, layout, display",
+            keywords: "colors tiling motion text size thinking reply speed",
             icon: "palette",
             run: () => openSheet({ type: "appearance" }),
         },
@@ -191,21 +214,27 @@ function actionItems() {
         },
         {
             label: prefs().peeks ? "Hide peek tiles" : "Show peek tiles",
-            detail: "Peeks: other sessions' live work beside this one",
+            detail: "other sessions beside this one",
+            keywords: "peeks live",
             icon: "tiles",
             keys: "Alt P",
             run: togglePeeks,
         },
         {
-            label: prefs().showThinking ? "Hide thinking" : "Show thinking",
-            detail: "Pi's thoughts above the live line and in the conversation",
+            label: prefs().showThinking === "off" ? "Show thinking" : "Hide thinking",
+            detail: "thoughts folded or open",
+            keywords: "thoughts reasoning",
             icon: "sparkle",
             keys: "Alt T",
-            run: () => setPrefs({ showThinking: !prefs().showThinking }),
+            run: () => {
+                const mode = toggleThinking();
+
+                notify("info", `Show thinking: ${thinkingName(mode)}.`);
+            },
         },
         {
             label: prefs().speed ? "Hide reply speed" : "Show reply speed",
-            detail: "how fast the last answer came, under the message box",
+            keywords: "tokens ttft fast",
             icon: "pulse",
             run: () => setPrefs({ speed: !prefs().speed }),
         },
@@ -218,14 +247,15 @@ function actionItems() {
         store.state.me?.role === "owner" &&
             store.state.server?.defaultModel !== undefined && {
                 label: "Default model",
-                detail: "owner default first; otherwise project, last picked, then Pi global",
+                detail: "fallback for new sessions",
+                keywords: "owner project global",
                 icon: "sparkle",
                 run: () => openSheet({ type: "model", id: "default", forDefault: true }),
             },
         conversation &&
             browserAvailable() && {
                 label: store.state.browserOpen ? "Close the browser" : "Open the browser",
-                detail: "see and test pages with Pi",
+                keywords: "pages web",
                 icon: "globe",
                 keys: "Alt B",
                 run: toggleBrowser,
@@ -237,7 +267,7 @@ function actionItems() {
         },
         {
             label: "All artifacts",
-            detail: "every session, with its current version",
+            detail: "across sessions",
             icon: "artifact",
             run: () => openSheet({ type: "all-artifacts" }),
         },
@@ -247,7 +277,7 @@ function actionItems() {
                     store.state.filesOpen && store.state.filesTab === "files"
                         ? "Close the files"
                         : "Files",
-                detail: "browse the folder, read files",
+                keywords: "browse folder",
                 icon: "folder",
                 keys: "Alt E",
                 run: () => toggleFiles("files"),
@@ -255,8 +285,7 @@ function actionItems() {
         conversation &&
             filesAvailable() && {
                 label: "Changes",
-                detail: "review what changed, file by file",
-                keywords: "diff",
+                keywords: "diff review",
                 icon: "fork",
                 run: () => toggleFiles("changes"),
             },
@@ -275,8 +304,7 @@ function actionItems() {
             },
         conversation && {
             label: "Find in this session",
-            detail: "messages, by words",
-            keywords: "search",
+            keywords: "search messages",
             icon: "search",
             keys: "Mod F",
             run: () => openSheet({ type: "find" }),
@@ -298,6 +326,20 @@ function actionItems() {
                 run: () => openSheet({ type: "rename" }),
             },
         session &&
+            canStart &&
+            !released && {
+                label: "Fork session",
+                detail: "up to the last reply",
+                icon: "fork",
+                run: () =>
+                    attempt(async () => {
+                        const created = await actions.forkSession(conversation.id);
+
+                        navigate(created.id);
+                        notify("info", "Opened the fork. The original is unchanged.");
+                    }),
+            },
+        session &&
             steer &&
             planAvailable() && {
                 label: view.plan?.on ? "Turn plan mode off" : "Turn plan mode on",
@@ -311,16 +353,23 @@ function actionItems() {
             icon: "pin",
             run: () => togglePin(conversation.id),
         },
-        session && {
-            label: "Mark unread",
-            detail: "this browser; opening it again clears it",
-            icon: "chat",
-            run: () => {
-                setUnread(conversation.id, true);
-                navigate(null);
-            },
-        },
-        conversation?.worktree && steer
+        hasUnread
+            ? {
+                  label: "Mark read",
+                  detail: "this browser",
+                  icon: "check",
+                  run: () => markRead([sessionEntry]),
+              }
+            : session && {
+                  label: "Mark unread",
+                  detail: "this browser",
+                  icon: "chat",
+                  run: () => {
+                      setUnread(conversation.id, true);
+                      navigate(null);
+                  },
+              },
+        !released && conversation?.worktree && steer
             ? {
                   label: "Worktree",
                   detail: conversation.worktree.branch,
@@ -328,16 +377,25 @@ function actionItems() {
                   icon: "fork",
                   run: () => openSheet({ type: "worktree" }),
               }
-            : conversation &&
-              steer &&
-              driving &&
-              !scoped() && {
-                  label: "Working directory",
-                  detail: shortPath(view.agent?.cwd, server?.home),
-                  keywords: "folder cwd",
-                  icon: "folder",
-                  run: () => openSheet({ type: "cwd", mode: "change" }),
-              },
+            : releasedWorktree && steer
+              ? {
+                    label: "Worktree",
+                    detail: `released · ${releasedWorktree.branch}`,
+                    keywords: "git branch released",
+                    icon: "fork",
+                    run: () => openSheet({ type: "worktree" }),
+                }
+              : conversation &&
+                steer &&
+                driving &&
+                !scoped() &&
+                !released && {
+                    label: "Working directory",
+                    detail: shortPath(view.agent?.cwd, server?.home),
+                    keywords: "folder cwd",
+                    icon: "folder",
+                    run: () => openSheet({ type: "cwd", mode: "change" }),
+                },
         conversation &&
             trustAvailable() && {
                 label: "Project trust",
@@ -410,6 +468,17 @@ function actionItems() {
             icon: "external",
             run: () => copyText(location.href).then(() => notify("info", "Link copied.")),
         },
+        here !== null && {
+            label: "Copy folder path",
+            detail: shortPath(here, server?.home),
+            keywords: "cwd directory",
+            icon: "copy",
+            run: () =>
+                copyText(here).then(
+                    () => notify("info", "Copied the folder path."),
+                    () => notify("error", "Could not copy the folder path."),
+                ),
+        },
         conversation && {
             label: "Session menu",
             icon: "more",
@@ -423,62 +492,96 @@ function actionItems() {
             },
         pipAvailable() && {
             label: "Ask PiP",
-            detail: "your assistant, over any screen",
+            detail: "your assistant",
             icon: "pip",
             keys: "Alt A",
             run: () => openPip(),
         },
+        assistantEnabled() && {
+            label: "Assistant",
+            detail: "voice assistant",
+            keywords: "voice assistant mode speak talk hush",
+            icon: "mic",
+            keys: shortcutKeys().join(" "),
+            run: () => openAssistant(),
+        },
+        pipAvailable() &&
+            !moduleDictationAvailable() && {
+                label: "Set up Assistant",
+                detail: "dictation and spoken replies, in Pocket Models",
+                keywords: "assistant voice hush pippen setup dictation",
+                icon: "mic",
+                run: () => openSheet({ type: "models", focus: "assistant" }),
+            },
+        {
+            label: "Pocket Models",
+            detail: "local models on this server",
+            keywords: "hush pippen voice pulse nano lancet guard download setup assistant",
+            icon: "download",
+            run: () => openSheet({ type: "models" }),
+        },
         {
             label: "Running now",
-            detail: "everything Pi is doing",
+            detail: "active runs and schedules",
             icon: "pulse",
             run: () => toggleBoard("running"),
         },
         session && {
             label: "Background",
-            detail: "what commands print as they run",
+            detail: "running commands",
             icon: "terminal",
             run: () => openSheet({ type: "background" }),
         },
         {
             label: store.state.board === "subagents" ? "Close the subagents board" : "Subagents",
-            detail: "subagents in every session",
+            detail: "across sessions",
             icon: "fork",
             run: () => toggleBoard("subagents"),
         },
         collab() && {
             label: "Notifications",
-            detail: "Pi finished, approvals, chat",
+            keywords: "approvals chat finished alerts push",
             icon: "pulse",
             run: () => openSheet({ type: "notifications" }),
         },
         triggersOn() &&
             me?.role !== "viewer" && {
                 label: "Webhooks and watches",
-                detail: "GitHub, other services",
-                keywords: "hooks triggers watch pull request",
+                keywords: "github hooks triggers watch pull request",
                 icon: "external",
                 run: () => openSheet({ type: "hooks" }),
             },
         me?.role === "owner" && {
             label: "Providers",
-            detail: "sign in to model providers",
+            keywords: "sign in api key models",
             icon: "key",
             run: () => openSheet({ type: "providers" }),
         },
+        me?.role === "owner" && {
+            label: "Worktrees",
+            detail:
+                server?.worktreesEnabled === false
+                    ? "new worktrees off"
+                    : server?.worktreeCleanupOnComplete === false
+                      ? "new worktrees on · worker cleanup off"
+                      : typeof server?.worktreeCleanupDelayHours === "number"
+                        ? `new worktrees on · release after ${server.worktreeCleanupDelayHours}h`
+                        : "allow new worktrees and worker cleanup",
+            keywords: "git worktree settings allow cleanup release",
+            icon: "fork",
+            run: () => openSheet({ type: "worktree" }),
+        },
         modelRefreshAvailable() && {
             label: "Refresh models",
-            detail: store.state.modelRefresh.loading
-                ? "refresh in progress"
-                : "reload configured models and check providers",
+            detail: store.state.modelRefresh.loading ? "refresh in progress" : undefined,
+            keywords: "reload providers",
             icon: "reload",
             run: refreshModels,
         },
         { label: "Extensions", icon: "shield", run: () => openSheet({ type: "extensions" }) },
         galleryAvailable() && {
             label: "Find extensions",
-            detail: "browse and install drop-ins",
-            keywords: "gallery",
+            keywords: "gallery browse install drop-ins",
             icon: "search",
             run: () => openSheet({ type: "gallery" }),
         },
@@ -545,27 +648,48 @@ function actionItems() {
     }));
 }
 
+export function launchSession(id) {
+    const { launcher, conversationId } = store.state;
+
+    // Keep the launcher in charge until navigation closes the old sheet. Otherwise the sheet
+    // restores its opener and the launcher's focus guard pulls focus back into search.
+    navigate(id);
+
+    if (launcher) {
+        // A cached session mounts before the browser blurs the inert launcher. Its composer
+        // must not mistake this search box for another field where the person is still typing.
+        const active = document.activeElement;
+
+        if (id !== conversationId && active?.matches(".launcher input")) {
+            active.blur();
+        }
+
+        store.set({ launcher: false });
+    }
+}
+
 function sessionItems() {
     const { sessions, server } = store.state;
-    // Every session, folded ones too; the numbers are Alt's, which skip what a fold hides.
-    const order = sessionOrder();
-    const archived = sessions.filter((session) => session.archived);
+    // The launcher includes every visible session, even without a numbered sidebar shortcut.
     const numbers = new Map(workspaceOrder().map((session, index) => [session.id, index]));
 
-    return [...order, ...archived].map((session) => {
+    return sessions.map((session) => {
         const number = numbers.get(session.id) ?? -1;
+        const waiting = session.waiting ? sessionStatus(session, {}).text : null;
         // Words extensions give it (`pocket.sessionSearch`), such as tags: matched after the title and folder.
         const words = sessionWords(session);
 
         return {
             kind: "session",
+            session,
             key: `session:${session.id}`,
             label: session.title ?? "New session",
             detail: shortPath(session.cwd, server?.home),
             status:
                 [
                     session.id === openId() ? "Current" : null,
-                    session.waiting ? "Waiting" : session.busy ? "Working" : null,
+                    waiting ?? (session.busy ? "Working" : null),
+                    worktreeReleasedOf(session) ? "Released" : null,
                     session.archived ? "Archived" : null,
                 ]
                     .filter(Boolean)
@@ -573,8 +697,7 @@ function sessionItems() {
             text: `${session.title ?? "New session"} ${shortPath(session.cwd, server?.home)}${words.length > 0 ? ` ${words.join(" ")}` : ""}`,
             words,
             keys: number >= 0 && number < 9 ? `Alt ${number + 1}` : undefined,
-            rank: session.archived ? -20 : -number * 0.01,
-            run: () => navigate(session.id),
+            rank: session.archived ? -20 : number < 0 ? -10 : -number * 0.01,
             folder: folderColor(session.cwd),
             tone: session.waiting ? "waiting" : session.busy ? "working" : "quiet",
         };
@@ -664,7 +787,7 @@ function resultDetail(item, hits) {
 
 const optionId = (item) => `launcher-option-${encodeURIComponent(item.key)}`;
 
-export function Launcher({ leaving, returnTo }) {
+export function Launcher({ leaving, returnTo, over = null }) {
     const [query, setQuery] = useState("");
     const [pick, setPick] = useState(0);
     const [announcement, setAnnouncement] = useState("");
@@ -672,6 +795,9 @@ export function Launcher({ leaving, returnTo }) {
     const list = useRef(null);
     const dialog = useRef(null);
     const chosen = useRef(false);
+    const hovered = useRef(null);
+
+    useLayerViewport(dialog);
 
     // Phones: a sheet from the bottom edge, which drags back down to close, as the app's other sheets do.
     useDragToClose(dialog, {
@@ -688,7 +814,7 @@ export function Launcher({ leaving, returnTo }) {
         const all = [
             ...(prefix === undefined || prefix === "session" ? sessionItems() : []),
             ...(prefix === undefined || prefix === "action" ? actionItems() : []),
-            ...(prefix === undefined || prefix === "theme" ? themeItems() : []),
+            ...((prefix === undefined && needle !== "") || prefix === "theme" ? themeItems() : []),
         ];
         const scored = [];
 
@@ -739,7 +865,7 @@ export function Launcher({ leaving, returnTo }) {
             }
 
             const limit =
-                needle === "" && prefix === undefined ? (kind === "session" ? 6 : 99) : 40;
+                needle === "" && prefix === undefined ? (kind === "session" ? 6 : 10) : 40;
 
             return {
                 kind,
@@ -765,6 +891,10 @@ export function Launcher({ leaving, returnTo }) {
         view.branch,
         conversationId,
         store.state.pinned,
+        store.state.unread,
+        store.state.peekSeen,
+        store.state.chatRead,
+        store.state.chatReads,
         store.state.browserOpen,
         store.state.filesOpen,
         store.state.filesTab,
@@ -880,35 +1010,47 @@ export function Launcher({ leaving, returnTo }) {
             for (const [child, owner] of blocked) {
                 restore(child, owner);
             }
-        };
-    }, [leaving]);
-    useEffect(
-        () => () => {
+
             if (!chosen.current) {
                 preview(null);
             }
 
+            // Waiting for unmount would lose the first keystroke in the underlying sheet, picker or composer.
             const active = document.activeElement;
             const lost =
                 active === null ||
                 active === document.body ||
                 active === input.current ||
-                active === dialog.current;
-            const sheet = document.querySelector(".sheet-host:not(.leaving) .sheet");
-            const back = sheet?.contains(returnTo) ? returnTo : (sheet ?? returnTo);
+                active === dialog.current ||
+                Boolean(overlay?.contains(active));
+            const sheet = document.querySelector(
+                '.sheet-host:not(.leaving, [data-navigation="sidebar"], [data-navigation="beside"]) :is(.sheet, .pop-menu)',
+            );
+            // Sheet and usePicker skip initial focus if the shell already has it.
+            const touch = matchMedia("(pointer: coarse)").matches;
+            const field = touch
+                ? null
+                : sheet?.querySelector("[autofocus], .pop-menu-search input");
+            const opener = sheet?.contains(returnTo)
+                ? returnTo
+                : (field ?? sheet?.querySelector(".pop-menu-list") ?? sheet ?? returnTo);
+            const back =
+                opener && opener !== document.body
+                    ? opener
+                    : document.querySelector(".pane .composer textarea, .splash-launcher");
 
             // A new launcher or a destination that already took focus keeps it.
             if (
                 !store.state.launcher &&
                 lost &&
                 back?.isConnected &&
-                typeof back.focus === "function"
+                typeof back.focus === "function" &&
+                !(touch && back.matches("input, textarea, [contenteditable]"))
             ) {
                 back.focus({ preventScroll: true });
             }
-        },
-        [],
-    );
+        };
+    }, [leaving]);
     useEffect(() => {
         if (leaving) {
             if (!chosen.current) {
@@ -921,9 +1063,20 @@ export function Launcher({ leaving, returnTo }) {
         preview(selected?.kind === "theme" && selected.theme ? selected.theme : null);
     }, [selected?.key, leaving]);
     useLayoutEffect(() => {
-        if (!leaving) {
-            list.current?.querySelector(".launcher-item.on")?.scrollIntoView({ block: "nearest" });
+        // A partial row under the mouse must not scroll the list away from the pointer.
+        if (!leaving && selected?.key !== hovered.current) {
+            if (selected) {
+                list.current
+                    ?.querySelector(".launcher-item.on")
+                    ?.scrollIntoView({ block: "nearest" });
+            } else {
+                dialog.current
+                    ?.querySelector(".launcher-empty")
+                    ?.scrollIntoView({ block: "start" });
+            }
         }
+
+        hovered.current = null;
     }, [selected?.key, index, needle, prefix, leaving]);
     useEffect(() => {
         const timer = setTimeout(() => {
@@ -940,11 +1093,16 @@ export function Launcher({ leaving, returnTo }) {
     const changeQuery = (next) => {
         setQuery(next);
         setPick(0);
+        list.current?.scrollTo({ top: 0 });
     };
 
     const chooseType = (next) => {
         changeQuery(next + (prefix ? query.slice(1) : query));
-        input.current?.focus({ preventScroll: true });
+
+        // Touch can browse the filters without summoning a keyboard over the matches.
+        if (document.activeElement !== dialog.current) {
+            input.current?.focus({ preventScroll: true });
+        }
     };
 
     const clear = () => {
@@ -955,7 +1113,14 @@ export function Launcher({ leaving, returnTo }) {
     const close = () => store.set({ launcher: false });
 
     const run = (item, event) => {
-        if (!item) {
+        // Enter can reach the previous selection before a shortcut's close is painted.
+        if (!item || !store.state.launcher) {
+            return;
+        }
+
+        if (item.kind === "session") {
+            launchSession(item.session.id);
+
             return;
         }
 
@@ -982,7 +1147,9 @@ export function Launcher({ leaving, returnTo }) {
     };
 
     const move = (by) => {
-        setPick((index + by + flat.length) % Math.max(1, flat.length));
+        const count = Math.max(1, flat.length);
+
+        setPick((index + (by % count) + count) % count);
         input.current?.focus({ preventScroll: true });
     };
 
@@ -999,13 +1166,16 @@ export function Launcher({ leaving, returnTo }) {
             !event.metaKey &&
             (altGr || (!event.ctrlKey && !event.altKey) || composing);
 
+        if (composing) {
+            event.stopPropagation();
+        }
+
         if (onDialog && typing) {
             input.current?.focus({ preventScroll: true });
 
             return;
         }
 
-        // The keys an input method uses to compose (Escape, Enter among them) are its own, not the launcher's.
         if (composing) {
             return;
         }
@@ -1027,18 +1197,10 @@ export function Launcher({ leaving, returnTo }) {
             return;
         }
 
-        if (
-            key === "ArrowDown" ||
-            (event.ctrlKey && (key === "n" || key === "j")) ||
-            (key === "Tab" && !event.shiftKey)
-        ) {
+        if (key === "ArrowDown" || (event.ctrlKey && (key === "n" || key === "j"))) {
             event.preventDefault();
             move(1);
-        } else if (
-            key === "ArrowUp" ||
-            (event.ctrlKey && key === "p") ||
-            (key === "Tab" && event.shiftKey)
-        ) {
+        } else if (key === "ArrowUp" || (event.ctrlKey && key === "p")) {
             event.preventDefault();
             move(-1);
         } else if (key === "PageDown") {
@@ -1059,6 +1221,7 @@ export function Launcher({ leaving, returnTo }) {
         class=${`launcher-overlay ${leaving ? "leaving" : ""}`}
         data-part="scrim"
         data-for="launcher"
+        data-over=${over ?? undefined}
         inert=${leaving}
         onMouseDown=${scrimPress(close)}
     >
@@ -1168,6 +1331,8 @@ export function Launcher({ leaving, returnTo }) {
                                 const mine = at++;
                                 const on = mine === index;
                                 const fullDetail = item.fullDetail;
+                                const draft =
+                                    item.kind === "session" ? `${optionId(item)}-draft` : undefined;
                                 const description = [
                                     item.label,
                                     fullDetail,
@@ -1186,10 +1351,16 @@ export function Launcher({ leaving, returnTo }) {
                                     role="option"
                                     tabindex="-1"
                                     aria-label=${description}
+                                    aria-describedby=${draft}
                                     aria-selected=${on}
                                     title=${description}
                                     onFocus=${() => mine !== index && setPick(mine)}
-                                    onMouseMove=${() => mine !== index && setPick(mine)}
+                                    onPointerMove=${(event) => {
+                                        if (event.pointerType === "mouse" && mine !== index) {
+                                            hovered.current = item.key;
+                                            setPick(mine);
+                                        }
+                                    }}
                                     onClick=${(event) => run(item, event)}
                                 >
                                     ${
@@ -1227,6 +1398,7 @@ export function Launcher({ leaving, returnTo }) {
                                     }
                                     <span class="main">
                                         <span class="launcher-title">
+                                            ${draft && html`<${DraftLabel} session=${item.session} labelId=${draft} />`}
                                             <${Marked} text=${item.label} hits=${item.hits} />
                                         </span>
                                         ${
@@ -1278,7 +1450,6 @@ export function Launcher({ leaving, returnTo }) {
                 flat.length === 0 &&
                 html`<div class="launcher-empty">
                     <strong>No matches for “${needle}”.</strong>
-                    <span>Try fewer words, or search all types.</span>
                     <button class="button" onClick=${clear}>Clear search</button>
                 </div>`
             }
@@ -1298,7 +1469,7 @@ export function Launcher({ leaving, returnTo }) {
                     <kbd>></kbd> actions <kbd>@</kbd> sessions <kbd>#</kbd> themes
                 </span>
                 <span class="launcher-touch-help">
-                    Tap a result · > actions, @ sessions, # themes
+                    > actions · @ sessions · # themes
                 </span>
             </div>
         </section>

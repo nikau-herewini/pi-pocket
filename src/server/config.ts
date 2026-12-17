@@ -43,6 +43,8 @@ export interface User {
     role: Role;
     /** sha256 of the user's login token; the token itself is only kept for the owner. */
     tokenHash: string;
+    /** Changes when sign-out cannot persist revocation in the push store. */
+    pushGeneration?: string;
     createdAt: number;
     lastSeen?: number;
     /** Conversation ids of the only sessions this person may open; absent means every session. */
@@ -91,6 +93,37 @@ export interface ModelChoice {
     thinkingLevel?: string;
 }
 
+export interface WorktreeAutoCleanupConfig {
+    enabled: boolean;
+    idleDays: number;
+}
+
+export const DEFAULT_WORKTREE_AUTO_CLEANUP_DAYS = 30;
+export const MIN_WORKTREE_AUTO_CLEANUP_DAYS = 7;
+export const MAX_WORKTREE_AUTO_CLEANUP_DAYS = 365;
+
+export const DEFAULT_WORKTREE_CLEANUP_DELAY_HOURS = 2;
+export const WORKTREE_CLEANUP_DELAY_CHOICES = [1, 2, 4, 12, 24] as const;
+
+export function isValidWorktreeAutoCleanupDays(value: unknown): value is number {
+    return (
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= MIN_WORKTREE_AUTO_CLEANUP_DAYS &&
+        value <= MAX_WORKTREE_AUTO_CLEANUP_DAYS
+    );
+}
+
+export function isValidWorktreeCleanupDelayHours(
+    value: unknown,
+): value is (typeof WORKTREE_CLEANUP_DELAY_CHOICES)[number] {
+    return (
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        (WORKTREE_CLEANUP_DELAY_CHOICES as readonly number[]).includes(value)
+    );
+}
+
 interface PocketConfig {
     version: 1;
     /** Printed in the login URL at every start. Keep this file private. */
@@ -105,17 +138,24 @@ interface PocketConfig {
     themeDefault?: ThemeDefault;
     /** Extension modules (file names in `src/server/extensions/`) the owner turned off. */
     disabledExtensions?: string[];
-    /** Extension modules the owner turned on. Matters for modules that are off by default, like Lancet Guard. */
+    /** Extension modules enabled at profile creation or by the owner; overrides the loader's legacy defaults. */
     enabledExtensions?: string[];
     /** "others": a guest cannot allow a risky call that their own message led to. Absent: anyone who can steer may. */
     approvals?: ApprovalRule;
     /** The tokens of context above which PiP compacts itself once idle; 0: only as sessions do. Absent: the default. */
     pipCompactAt?: number;
+    /** Optional per-model auto-compaction thresholds for ordinary sessions (`provider/modelId` → tokens). */
+    modelAutoCompactAt?: Record<string, number>;
     /**
      * The models (`provider/modelId`) Pi may start subagents on, as the owner allowed them.
      * Absent or empty: none, and subagents always run on their session's model.
      */
     subagentModels?: string[];
+    /**
+     * The classifier model (`provider/modelId`) modules use when their own setting is empty, as the owner chose it in
+     * Providers. Absent: none chosen, and the classifier features do nothing.
+     */
+    classifierModel?: string;
     /** The most hours a run waits for a model's limit to clear (`limit-gate.ts`); 0: it does not wait. Absent: 6. */
     limitWaitHours?: number;
     /**
@@ -123,6 +163,28 @@ interface PocketConfig {
      * setting with no value here has its default. Since 0.22.0; an older Pi Pocket ignores it.
      */
     extensionSettings?: Record<string, Record<string, string | number | boolean>>;
+    /**
+     * Opt-in automatic cleanup of idle, clean, Pocket-owned archived session worktrees (`session-cleanup.ts`).
+     * Disabled by default; an older Pi Pocket ignores it.
+     */
+    worktreeAutoCleanup?: WorktreeAutoCleanupConfig;
+    /** Whether Pocket may create new managed git worktrees. Absent (default): true. */
+    worktreesEnabled?: boolean;
+    /**
+     * Whether new owner-controlled linked workers' own isolated worktrees are released automatically after explicit
+     * lead acceptance (`team accept`) or manual archive. Separate from `worktreeAutoCleanup`. Absent (default): true.
+     */
+    worktreeCleanupOnComplete?: boolean;
+    /**
+     * Hours of inactivity after explicit acceptance or manual archive before releasing a clean finished worker's
+     * worktree (`WORKTREE_CLEANUP_DELAY_CHOICES`). Absent (default): 2.
+     */
+    worktreeCleanupDelayHours?: number;
+    /**
+     * Monotonic generation incremented whenever the owner disables `worktreeCleanupOnComplete`. Persisted so a prior
+     * release handoff can never be replayed after a rapid off/on toggle or restart.
+     */
+    worktreeCleanupOnCompleteGen?: number;
 }
 
 /** The hours a run waits for a model's limit to clear, until the owner says otherwise. */
@@ -166,6 +228,13 @@ export class ConfigStore {
             this.#config = {
                 version: 1,
                 ownerToken,
+                // Seed new profiles only. Missing flags in an existing profile must keep their old meaning.
+                enabledExtensions: [
+                    "agent-teams.ts",
+                    "pocket-relay.ts",
+                    "relay-triage.ts",
+                    "run-outcomes.ts",
+                ],
                 users: [
                     {
                         id: randomUUID(),
@@ -269,6 +338,53 @@ export class ConfigStore {
         this.save();
     }
 
+    /** Optional per-model auto-compaction thresholds for ordinary sessions (`provider/modelId` → tokens). */
+    get modelAutoCompactAt(): Readonly<Record<string, number>> {
+        const raw = this.#config.modelAutoCompactAt;
+
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+            return {};
+        }
+
+        const out: Record<string, number> = {};
+
+        for (const [spec, tokens] of Object.entries(raw)) {
+            const key = spec.trim();
+            const slash = key.indexOf("/");
+
+            if (
+                slash > 0 &&
+                slash < key.length - 1 &&
+                typeof tokens === "number" &&
+                Number.isSafeInteger(tokens) &&
+                tokens > 0
+            ) {
+                out[key] = tokens;
+            }
+        }
+
+        return out;
+    }
+
+    setModelAutoCompactAt(model: string, tokens: number | undefined): void {
+        const key = model.trim();
+        const next: Record<string, number> = { ...this.modelAutoCompactAt };
+
+        if (tokens === undefined) {
+            delete next[key];
+        } else {
+            next[key] = tokens;
+        }
+
+        if (Object.keys(next).length === 0) {
+            delete this.#config.modelAutoCompactAt;
+        } else {
+            this.#config.modelAutoCompactAt = next;
+        }
+
+        this.save();
+    }
+
     /** The models Pi may start subagents on (`provider/modelId`); empty: none. */
     get subagentModels(): readonly string[] {
         const models = this.#config.subagentModels;
@@ -287,6 +403,24 @@ export class ConfigStore {
             delete this.#config.subagentModels;
         } else {
             this.#config.subagentModels = [...models];
+        }
+
+        this.save();
+    }
+
+    /** The owner's shared classifier model (`provider/modelId`); undefined: none chosen. */
+    get classifierModel(): string | undefined {
+        const model = this.#config.classifierModel;
+
+        // Read from a file people may have edited: only a provider/modelId string counts.
+        return typeof model === "string" && model.indexOf("/") > 0 ? model.trim() : undefined;
+    }
+
+    set classifierModel(model: string | undefined) {
+        if (model === undefined) {
+            delete this.#config.classifierModel;
+        } else {
+            this.#config.classifierModel = model;
         }
 
         this.save();
@@ -320,6 +454,110 @@ export class ConfigStore {
             delete this.#config.approvals;
         } else {
             this.#config.approvals = rule;
+        }
+
+        this.save();
+    }
+
+    /** Opt-in automatic cleanup of clean, idle, Pocket-owned archived worktrees. Fails closed to disabled. */
+    get worktreeAutoCleanup(): WorktreeAutoCleanupConfig {
+        const raw = this.#config.worktreeAutoCleanup;
+
+        if (raw === undefined || typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+            return { enabled: false, idleDays: DEFAULT_WORKTREE_AUTO_CLEANUP_DAYS };
+        }
+
+        if (typeof raw.enabled !== "boolean" || !isValidWorktreeAutoCleanupDays(raw.idleDays)) {
+            return { enabled: false, idleDays: DEFAULT_WORKTREE_AUTO_CLEANUP_DAYS };
+        }
+
+        return {
+            enabled: raw.enabled,
+            idleDays: raw.idleDays,
+        };
+    }
+
+    set worktreeAutoCleanup(next: WorktreeAutoCleanupConfig) {
+        if (typeof next.enabled !== "boolean" || !isValidWorktreeAutoCleanupDays(next.idleDays)) {
+            throw new RangeError(
+                `worktreeAutoCleanup must have a boolean enabled flag and an integer idleDays from ${MIN_WORKTREE_AUTO_CLEANUP_DAYS} to ${MAX_WORKTREE_AUTO_CLEANUP_DAYS}.`,
+            );
+        }
+
+        const { enabled, idleDays } = next;
+
+        if (!enabled && idleDays === DEFAULT_WORKTREE_AUTO_CLEANUP_DAYS) {
+            delete this.#config.worktreeAutoCleanup;
+        } else {
+            this.#config.worktreeAutoCleanup = { enabled, idleDays };
+        }
+
+        this.save();
+    }
+
+    get worktreesEnabled(): boolean {
+        const raw = this.#config.worktreesEnabled;
+
+        return raw === undefined ? true : raw === true;
+    }
+
+    set worktreesEnabled(enabled: boolean) {
+        if (enabled) {
+            delete this.#config.worktreesEnabled;
+        } else {
+            this.#config.worktreesEnabled = false;
+        }
+
+        this.save();
+    }
+
+    get worktreeCleanupOnComplete(): boolean {
+        const raw = this.#config.worktreeCleanupOnComplete;
+
+        return raw === undefined ? true : raw === true;
+    }
+
+    /** Policy generation for completion-release handoffs; corrupt values return -1 (fail-closed mismatch). */
+    get worktreeCleanupOnCompleteGeneration(): number {
+        const raw = this.#config.worktreeCleanupOnCompleteGen;
+
+        if (raw === undefined) {
+            return 0;
+        }
+
+        return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : -1;
+    }
+
+    set worktreeCleanupOnComplete(enabled: boolean) {
+        if (enabled) {
+            delete this.#config.worktreeCleanupOnComplete;
+        } else {
+            const current = this.worktreeCleanupOnCompleteGeneration;
+
+            this.#config.worktreeCleanupOnComplete = false;
+            this.#config.worktreeCleanupOnCompleteGen = current >= 0 ? current + 1 : 1;
+        }
+
+        this.save();
+    }
+
+    get worktreeCleanupDelayHours(): number {
+        const raw = this.#config.worktreeCleanupDelayHours;
+
+        return isValidWorktreeCleanupDelayHours(raw) ? raw : DEFAULT_WORKTREE_CLEANUP_DELAY_HOURS;
+    }
+
+    set worktreeCleanupDelayHours(hours: number) {
+        if (!isValidWorktreeCleanupDelayHours(hours)) {
+            throw new RangeError(
+                `worktreeCleanupDelayHours must be one of ${WORKTREE_CLEANUP_DELAY_CHOICES.join(", ")}.`,
+            );
+        }
+
+        if (hours === DEFAULT_WORKTREE_CLEANUP_DELAY_HOURS) {
+            delete this.#config.worktreeCleanupDelayHours;
+        } else {
+            this.#config.worktreeCleanupDelayHours = hours;
         }
 
         this.save();
@@ -381,6 +619,32 @@ export class ConfigStore {
 
     userById(id: string): User | undefined {
         return this.#config.users.find((user) => user.id === id);
+    }
+
+    pushCredential(id: string): string | undefined {
+        const user = this.userById(id);
+
+        return user?.tokenHash
+            ? hashToken(`push:${user.tokenHash}:${user.pushGeneration ?? ""}`)
+            : undefined;
+    }
+
+    revokeUserPush(id: string): void {
+        const user = this.userById(id);
+
+        if (user !== undefined) {
+            const previous = user.pushGeneration;
+
+            user.pushGeneration = randomUUID();
+
+            try {
+                this.save();
+            } catch (error) {
+                user.pushGeneration = previous;
+
+                throw error;
+            }
+        }
     }
 
     addUser(name: string, role: Role, sessions?: string[]): { user: User; token: string } {

@@ -1,14 +1,19 @@
 /**
- * Removing a session takes it out of the app, but its transcript stays in storage: Pi Durable cannot purge a
- * conversation yet. `pocket.deleted` keeps each removed session, the queue for such a purge. A removal is one commit,
- * then the files: after a restart, `resume` goes on with the files.
+ * Removing a session takes it out of the app and deletes Pocket's own files (worktree, uploads, background logs, and
+ * artifacts) through normal Pi Durable commits — never mutating SQLite behind a live `Harness`. `pocket.deleted`
+ * records each removed session; when the owner explicitly schedules a database purge (`pending-purge.json`), the next
+ * startup runs `runStartupPurgeIfScheduled()` BEFORE Pi Durable opens `SqliteStorage`/`Harness` so purged rows can
+ * never desynchronize Pi Durable's in-memory caches.
  */
-import { existsSync } from "node:fs";
-import { lstat, opendir, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { type BigIntStats, lstatSync } from "node:fs";
+import { lstat, opendir, rmdir, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import type { PocketApp } from "./app.ts";
+import { retireArtifacts, startAssetSweep } from "./artifacts.ts";
+import { isLiveBackgroundTask } from "./background.ts";
 import {
     ArtifactSharesDoc,
     DeletedDoc,
@@ -22,13 +27,45 @@ import {
 } from "./docs.ts";
 import { describe, HttpError } from "./errors.ts";
 import { git } from "./git.ts";
+import type { ManagedFolderProof } from "./managed-storage.ts";
 import { sessionKey } from "./memory.ts";
 import { isEnvFile } from "./secrets.ts";
+import {
+    checkCompactSpace,
+    clearPendingPurge,
+    databaseStats,
+    durableNextSeq,
+    estimateConversationBytesMap,
+    readLastPurge,
+    readPendingPurge,
+    writeLastPurge,
+    writePendingPurge,
+} from "./sqlite-purge.ts";
+import {
+    type AutoCleanupOutcome,
+    type AutoCleanupPreview,
+    type AutoCleanupStatus,
+    WorktreeAutoCleanup,
+} from "./worktree-auto-cleanup.ts";
+import { scanWorktreeInventory, type WorktreeInventory } from "./worktree-inventory.ts";
 import { inWorktree, removeWorktree, type Worktree } from "./worktrees.ts";
 
 const context = BACKGROUND_CONTEXT;
 
 const ENV_STAYS = "Its worktree has an env file that git ignores. Move or delete it first.";
+const NO_ELIGIBLE_HEIR =
+    "Another session still points to this worktree and cannot take ownership of it. Remove or move that session first.";
+
+function canInheritWorktree(meta: SessionMeta): boolean {
+    return meta.worktree === undefined && meta.worktreeReleased === undefined;
+}
+
+function hasPendingWorktreeRelease(meta: SessionMeta): boolean {
+    return (
+        meta.worktreeReleased?.state === "releasing" ||
+        (meta.worktree !== undefined && meta.worktreeReleased !== undefined)
+    );
+}
 
 /** The most files a size counts in one folder tree: a huge one shows as at least that much. */
 const MAX_COUNTED = 200_000;
@@ -36,7 +73,7 @@ const MAX_COUNTED = 200_000;
 export const MAX_SESSIONS = 500;
 
 /** `env`: an env file that git ignores, which `git worktree remove` would delete. Only `clean` goes. */
-export type WorktreeState = "clean" | "changes" | "shared" | "busy" | "env";
+export type WorktreeState = "clean" | "changes" | "shared" | "busy" | "background" | "env";
 
 export type SessionPlan = {
     id: number;
@@ -45,9 +82,10 @@ export type SessionPlan = {
     archived: boolean;
     blocked?: string;
     worktree?: { path: string; branch: string; bytes: number; state: WorktreeState };
-    /** Its uploads; `kept`: a live fork reads them, so they stay. */
-    uploads: { bytes: number; kept: boolean };
+    uploads: UploadEstimate;
     logs: number;
+    /** Approximate bytes used by this session's transcript and documents in `pocket.sqlite`. */
+    dbBytes: number;
     ends: {
         schedules: number;
         background: number;
@@ -60,9 +98,84 @@ export type SessionPlan = {
     };
 };
 
+type UploadEstimate = {
+    bytes: number;
+    removableBytes: number;
+    retainedBytes: number;
+    kept: boolean;
+};
+
+function noUploads(): UploadEstimate {
+    return { bytes: 0, removableBytes: 0, retainedBytes: 0, kept: false };
+}
+
 export type CleanupOutcome = { id: number; done: boolean; why?: string; bytes?: number };
 
+export type ScheduledPurgeSummary = {
+    sessions: number;
+    compact: boolean;
+    requestedAt: number;
+};
+
+export type LastPurgeSummary = {
+    completedAt: number;
+    purgedSessions: number;
+    keptForForks: number;
+    compacted: boolean;
+    freedBytes: number;
+    afterBytes: number;
+    error?: string;
+};
+
+export type StorageStatus = {
+    fileBytes: number;
+    freeBytes: number;
+    availableBytes: number;
+    estimatedCompactBytes: number;
+    largeDatabase: boolean;
+    pendingPurge: number;
+    retainedByForks: number;
+    scheduledPurge: ScheduledPurgeSummary | null;
+    lastPurge: LastPurgeSummary | null;
+};
+
+export type RemoveResult = {
+    outcomes: CleanupOutcome[];
+};
+
+export type CleanupJobPhase = "removing" | "releasing" | "done" | "failed";
+
+export type CleanupJob = {
+    id: string;
+    kind: "remove";
+    phase: CleanupJobPhase;
+    detail: string;
+    completed: number;
+    total: number;
+    removedCount: number;
+    failedCount: number;
+    firstError?: string;
+    fileBytesFreed: number;
+    startedAt: number;
+    finishedAt?: number;
+    error?: string;
+};
+
+const yieldTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 /** Links not followed; 0 when it is not there. */
+/** Whether anything is at `path`: a folder, a file, or a link, even a broken one. */
+function present(path: string): boolean {
+    try {
+        lstatSync(path);
+
+        return true;
+    } catch (error) {
+        // Only a path that is not there is gone; one that cannot be read may still hold something.
+        return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+}
+
 async function sizeOf(path: string): Promise<number> {
     let bytes = 0;
     let counted = 0;
@@ -166,11 +279,163 @@ async function hasIgnoredEnv(path: string): Promise<boolean> {
     return false;
 }
 
+type UploadHold = "all" | Set<string> | undefined;
+type UploadRetention = (owner: number) => UploadHold;
+
+function validId(value: unknown): value is number {
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Retention is not authorization. A damaged catalogue must not grant reads or lose files. */
+function uploadRetention(
+    sessions: Record<string, SessionMeta> | undefined,
+    deleted: Record<string, RemovedSession>,
+    leaving: ReadonlySet<number>,
+): UploadRetention {
+    const holds = new Map<number, Exclude<UploadHold, undefined>>();
+    let unknownOwner = sessions === undefined;
+
+    for (const [key, meta] of Object.entries(sessions ?? {})) {
+        if (leaving.has(Number(key))) {
+            continue;
+        }
+
+        holds.set(Number(key), "all");
+
+        if (meta.forkedFrom === undefined && meta.inheritedUploads === undefined) {
+            continue;
+        }
+
+        const ancestors = new Set<number>();
+        let uncertain = !Array.isArray(meta.inheritedUploads);
+        let link = meta.forkedFrom;
+
+        while (link !== undefined) {
+            if (!validId(link?.id) || ancestors.has(link.id)) {
+                unknownOwner = true;
+                uncertain = true;
+                break;
+            }
+
+            ancestors.add(link.id);
+            const source = sessions?.[String(link.id)] ?? deleted[String(link.id)];
+
+            if (source === undefined) {
+                // A missing record can hide an earlier source whose ID we cannot recover.
+                unknownOwner = true;
+                uncertain = true;
+                break;
+            }
+
+            link = source.forkedFrom;
+        }
+
+        for (const ref of Array.isArray(meta.inheritedUploads) ? meta.inheritedUploads : []) {
+            const match = typeof ref === "string" && /^([1-9]\d*)\/([^/\\\x00-\x1f]+)$/u.exec(ref);
+            const owner = match ? Number(match[1]) : NaN;
+
+            if (!match || !validId(owner) || match[2] === "." || match[2] === "..") {
+                uncertain = true;
+                // A damaged name can still identify a source outside the surviving lineage.
+                const source = typeof ref === "string" ? Number(ref.split("/", 1)[0]) : NaN;
+
+                if (validId(source)) {
+                    ancestors.add(source);
+                }
+
+                continue;
+            }
+
+            if (!ancestors.has(owner)) {
+                uncertain = true;
+                ancestors.add(owner);
+            }
+
+            const names = holds.get(owner) ?? new Set<string>();
+
+            if (names !== "all") {
+                names.add(match[2]!);
+                holds.set(owner, names);
+            }
+        }
+
+        if (uncertain) {
+            unknownOwner ||= ancestors.size === 0;
+
+            for (const owner of ancestors) {
+                holds.set(owner, "all");
+            }
+        }
+    }
+
+    return (owner) => (unknownOwner ? "all" : holds.get(owner));
+}
+
 export class SessionCleanup {
     readonly #app: PocketApp;
+    #resuming: Promise<void> | undefined;
+    #job: CleanupJob | undefined;
+    #manualOps = 0;
+    readonly autoWorktreeCleanup: WorktreeAutoCleanup;
 
     constructor(app: PocketApp) {
         this.#app = app;
+        this.autoWorktreeCleanup = new WorktreeAutoCleanup(
+            app,
+            () => this.#isJobRunning() || this.#manualOps > 0,
+        );
+    }
+
+    async worktreeInventory(userId: string, signal?: AbortSignal): Promise<WorktreeInventory> {
+        this.#requireOwner(userId);
+        await this.#resuming?.catch(() => undefined);
+
+        return scanWorktreeInventory(this.#app, { signal });
+    }
+
+    autoWorktreeCleanupStatus(userId: string): AutoCleanupStatus {
+        return this.autoWorktreeCleanup.status(userId);
+    }
+
+    setAutoWorktreeCleanup(
+        userId: string,
+        patch: { enabled?: unknown; idleDays?: unknown },
+    ): AutoCleanupStatus {
+        return this.autoWorktreeCleanup.configure(userId, patch);
+    }
+
+    async previewAutoWorktreeCleanup(
+        userId: string,
+        idleDays?: unknown,
+        signal?: AbortSignal,
+    ): Promise<AutoCleanupPreview> {
+        await this.#resuming?.catch(() => undefined);
+
+        return this.autoWorktreeCleanup.preview(userId, idleDays, signal);
+    }
+
+    runAutoWorktreeCleanup(
+        trigger: "scheduled" | "manual" = "scheduled",
+        options?: { now?: number },
+    ): Promise<AutoCleanupOutcome | null> {
+        return this.autoWorktreeCleanup.runSweep(trigger, options);
+    }
+
+    close(): Promise<void> {
+        return this.autoWorktreeCleanup.close();
+    }
+
+    /** Current or most recent background cleanup/compaction job, for live progress polling. */
+    jobStatus(userId: string): CleanupJob | null {
+        this.#requireOwner(userId);
+
+        return this.#job === undefined ? null : { ...this.#job };
+    }
+
+    #isJobRunning(): boolean {
+        return (
+            this.#job !== undefined && this.#job.phase !== "done" && this.#job.phase !== "failed"
+        );
     }
 
     #requireOwner(userId: string): void {
@@ -193,47 +458,146 @@ export class SessionCleanup {
         });
     }
 
-    #uploads(id: number): string {
-        return join(this.#app.dataDir, "uploads", String(id));
+    async #retention(leaving: ReadonlySet<number>): Promise<UploadRetention> {
+        const sessions = await this.#app.harness.snapshot(SessionsDoc, context);
+        const deleted = await this.#app.harness.snapshot(DeletedDoc, context);
+
+        return uploadRetention(sessions?.items, deleted?.items ?? {}, leaving);
     }
 
-    #logs(id: number): string {
-        return join(this.#app.dataDir, "background", String(id));
-    }
+    /** The plan and sweep use the same classification. An unknown layout stays, even without known readers. */
+    async #flatFiles(
+        store: "uploads" | "background",
+        id: number,
+        hold: UploadHold,
+        sweep?: { proof: ManagedFolderProof | undefined; removed(bytes: number): void },
+    ): Promise<UploadEstimate> {
+        const result = noUploads();
+        const storage = this.#app.managedStorage;
+        const checkedFolder = () =>
+            sweep === undefined
+                ? storage.folder(store, String(id))
+                : storage.verifiedFolder(store, String(id), sweep.proof);
+        const folder = checkedFolder();
 
-    /**
-     * The sessions whose uploads a live session reads: itself, and the sessions it was forked from (`workspace.ts`).
-     * `items`: the sessions as a transaction reads them, instead of the app's.
-     */
-    #readByForks(leaving: ReadonlySet<number>, items?: Record<string, SessionMeta>): Set<number> {
-        const read = new Set<number>();
-        const live =
-            items === undefined
-                ? this.#app.sessions().map((session) => session.id)
-                : Object.entries(items)
-                      .filter(([, meta]) => meta.pip === undefined)
-                      .map(([key]) => Number(key));
-        const forkedFrom = (id: number) =>
-            items?.[String(id)]?.forkedFrom ??
-            this.#app.forkedFrom(id as unknown as ConversationId);
+        if (folder === undefined) {
+            return result;
+        }
 
-        for (const id of live) {
-            if (leaving.has(id)) {
-                continue;
+        const keepAll = async () => {
+            if (checkedFolder() !== folder) {
+                throw new Error("The managed folder changed.");
             }
 
-            let at = forkedFrom(id);
+            result.kept = true;
 
-            for (let depth = 0; at !== undefined && depth < 64; depth++) {
-                read.add(at.id);
-                at = forkedFrom(at.id);
+            if (sweep === undefined) {
+                result.bytes = result.retainedBytes = await sizeOf(folder);
+            }
+
+            return result;
+        };
+
+        if (hold === "all") {
+            return keepAll();
+        }
+
+        const entries = new Map<string, Pick<BigIntStats, "size" | "dev" | "ino" | "ctimeNs">>();
+        const dir = await opendir(folder);
+
+        for await (const entry of dir) {
+            if (!entry.isFile() || entries.size >= MAX_COUNTED) {
+                return keepAll();
+            }
+
+            const stat = await lstat(join(folder, entry.name), { bigint: true });
+
+            if (!stat.isFile() || !stat.ino || stat.nlink !== 1n) {
+                return keepAll();
+            }
+
+            const { size, dev, ino, ctimeNs } = stat;
+
+            entries.set(entry.name, { size, dev, ino, ctimeNs });
+        }
+
+        if (hold !== undefined && [...hold].some((name) => !entries.has(name))) {
+            return keepAll();
+        }
+
+        result.kept = hold !== undefined;
+
+        for (const [name, stat] of entries) {
+            const size = Number(stat.size);
+
+            result.bytes += size;
+
+            if (hold?.has(name)) {
+                result.retainedBytes += size;
+            } else {
+                result.removableBytes += size;
+
+                if (sweep !== undefined) {
+                    const path = join(folder, name);
+                    const current = await lstat(path, { bigint: true });
+
+                    if (
+                        checkedFolder() !== folder ||
+                        current.dev !== stat.dev ||
+                        current.ino !== stat.ino ||
+                        current.ctimeNs !== stat.ctimeNs
+                    ) {
+                        throw new Error("The file changed during cleanup.");
+                    }
+
+                    await unlink(path);
+                    sweep.removed(size);
+                }
             }
         }
 
-        return read;
+        if (sweep !== undefined && !result.kept) {
+            if (checkedFolder() !== folder) {
+                throw new Error("The managed folder changed.");
+            }
+
+            await rmdir(folder);
+        }
+
+        return result;
     }
 
-    async #worktree(id: ConversationId, worktree: Worktree): Promise<SessionPlan["worktree"]> {
+    /** Sessions outside `leaving` that work in `worktree` (a fork without one of its own), oldest first. */
+    #sharers(
+        items: Record<string, SessionMeta>,
+        worktree: Worktree,
+        leaving: ReadonlySet<number>,
+    ): [string, SessionMeta][] {
+        return Object.entries(items)
+            .filter(
+                ([key, other]) =>
+                    !leaving.has(Number(key)) &&
+                    other.pip === undefined &&
+                    [other.cwd, this.#app.cwdOf(Number(key) as unknown as ConversationId)].some(
+                        (cwd) => cwd !== undefined && inWorktree(worktree, cwd),
+                    ),
+            )
+            .sort(([a, x], [b, y]) => x.createdAt - y.createdAt || Number(a) - Number(b));
+    }
+
+    #worktreeFolder(worktree: Worktree): string | undefined {
+        return this.#app.managedStorage.worktreeFolder(worktree.path);
+    }
+
+    async #worktree(
+        id: ConversationId,
+        worktree: Worktree,
+        backgroundBlocked = false,
+    ): Promise<SessionPlan["worktree"]> {
+        if (this.#worktreeFolder(worktree) === undefined) {
+            return undefined;
+        }
+
         const app = this.#app;
         const inside = (cwd: string) => inWorktree(worktree, cwd);
         const mine = new Set(app.conversationsOf(id).map(Number));
@@ -252,18 +616,14 @@ export class SessionCleanup {
         ) {
             state = "shared";
         } else {
-            const status = await git(worktree.path, ["status", "--porcelain"]).catch(
-                () => undefined,
-            );
-
-            if (status === undefined) {
-                return undefined;
-            }
+            const status = await git(worktree.path, ["status", "--porcelain"]);
 
             if (status.trim() !== "") {
                 state = "changes";
             } else if (await hasIgnoredEnv(worktree.path).catch(() => true)) {
                 state = "env";
+            } else if (backgroundBlocked) {
+                state = "background";
             }
         }
 
@@ -277,7 +637,6 @@ export class SessionCleanup {
 
     async #plan(
         id: ConversationId,
-        readByForks: ReadonlySet<number>,
         docs: {
             hooks: { target: number }[];
             watches: { target: number }[];
@@ -285,6 +644,7 @@ export class SessionCleanup {
             links: { conversation?: number }[];
             lessons: { project?: string }[];
         },
+        options: { fast?: boolean; dbBytesByConversation?: ReadonlyMap<number, number> } = {},
     ): Promise<SessionPlan | undefined> {
         const app = this.#app;
         const meta = app.sessionMeta(id);
@@ -297,34 +657,91 @@ export class SessionCleanup {
         const numbers = new Set(tree.map(Number));
         let schedules = 0;
         let background = 0;
-        let uploads = 0;
+        let backgroundUncertain = false;
         let logs = 0;
 
-        for (const each of tree) {
-            schedules += (await app.schedules.list(each)).length;
-            background += (await app.background.list(each)).filter(
-                (task) => task.status === "running" || task.status === "starting",
-            ).length;
-            uploads += await sizeOf(this.#uploads(Number(each)));
-            logs += await sizeOf(this.#logs(Number(each)));
+        if (options.fast !== true) {
+            for (const each of tree) {
+                schedules += (await app.schedules.list(each)).length;
+                const tasks = await app.background.list(each).catch(() => undefined);
+
+                if (tasks === undefined) {
+                    backgroundUncertain = true;
+                } else {
+                    background += tasks.filter(isLiveBackgroundTask).length;
+                }
+
+                try {
+                    logs += (await this.#flatFiles("background", Number(each), undefined))
+                        .removableBytes;
+                } catch {
+                    // An unverified folder contributes no removable bytes.
+                }
+            }
         }
 
         const watch = await app.watches.get(id);
-        const worktree =
-            meta.worktree === undefined ? undefined : await this.#worktree(id, meta.worktree);
+        const pendingRelease = hasPendingWorktreeRelease(meta);
+        let worktree;
+        let unverified: string | undefined;
+
+        if (meta.worktree !== undefined && !pendingRelease) {
+            try {
+                worktree = await this.#worktree(
+                    id,
+                    meta.worktree,
+                    options.fast !== true && (background > 0 || backgroundUncertain),
+                );
+            } catch {
+                unverified = "Its worktree could not be verified.";
+            }
+        }
+
+        const noEligibleHeir =
+            worktree?.state === "shared" &&
+            meta.worktree !== undefined &&
+            !app.sessions().some((session) => {
+                if (numbers.has(session.id)) {
+                    return false;
+                }
+
+                const otherId = session.id as unknown as ConversationId;
+                const other = app.sessionMeta(otherId);
+
+                return (
+                    other !== undefined &&
+                    other.pip === undefined &&
+                    canInheritWorktree(other) &&
+                    [other.cwd, app.cwdOf(otherId)].some(
+                        (cwd) => cwd !== undefined && inWorktree(meta.worktree!, cwd),
+                    )
+                );
+            });
         const busy = tree.some((each) => app.isBusy(each));
         const blocked =
             meta.archived !== true
                 ? "Archive it first."
-                : busy
-                  ? "Pi is working in it. Stop it first."
-                  : worktree?.state === "busy"
-                    ? "Pi is working in its worktree. Stop it first."
-                    : worktree?.state === "changes"
-                      ? "Its worktree has uncommitted changes. Commit or discard them first."
-                      : worktree?.state === "env"
-                        ? ENV_STAYS
-                        : undefined;
+                : pendingRelease
+                  ? "Its worktree is awaiting automatic release recovery. Restart the server or wait for recovery first."
+                  : busy
+                    ? "Pi is working in it. Stop it first."
+                    : worktree?.state === "busy"
+                      ? "Pi is working in its worktree. Stop it first."
+                      : worktree?.state === "changes"
+                        ? "Its worktree has uncommitted changes. Commit or discard them first."
+                        : worktree?.state === "env"
+                          ? ENV_STAYS
+                          : noEligibleHeir
+                            ? NO_ELIGIBLE_HEIR
+                            : unverified;
+
+        let dbBytes = 0;
+
+        if (options.dbBytesByConversation !== undefined) {
+            for (const convId of numbers) {
+                dbBytes += options.dbBytesByConversation.get(convId) ?? 0;
+            }
+        }
 
         return {
             id: Number(id),
@@ -333,20 +750,37 @@ export class SessionCleanup {
             archived: meta.archived === true,
             ...(blocked === undefined ? {} : { blocked }),
             ...(worktree === undefined ? {} : { worktree }),
-            uploads: { bytes: uploads, kept: readByForks.has(Number(id)) },
+            uploads: noUploads(),
             logs,
+            dbBytes,
             ends: {
                 schedules,
                 background,
                 prWatch: watch?.status === "watching",
-                hooks: docs.hooks.filter((hook) => numbers.has(hook.target)).length,
-                repoWatches: docs.watches.filter((watch) => numbers.has(watch.target)).length,
-                shares: docs.shares.filter((share) => numbers.has(Number(share.conversation)))
-                    .length,
-                links: docs.links.filter(
-                    (link) => link.conversation !== undefined && numbers.has(link.conversation),
-                ).length,
-                lessons: docs.lessons.filter((lesson) => lesson.project === sessionKey(id)).length,
+                hooks:
+                    options.fast === true
+                        ? 0
+                        : docs.hooks.filter((hook) => numbers.has(hook.target)).length,
+                repoWatches:
+                    options.fast === true
+                        ? 0
+                        : docs.watches.filter((watch) => numbers.has(watch.target)).length,
+                shares:
+                    options.fast === true
+                        ? 0
+                        : docs.shares.filter((share) => numbers.has(Number(share.conversation)))
+                              .length,
+                links:
+                    options.fast === true
+                        ? 0
+                        : docs.links.filter(
+                              (link) =>
+                                  link.conversation !== undefined && numbers.has(link.conversation),
+                          ).length,
+                lessons:
+                    options.fast === true
+                        ? 0
+                        : docs.lessons.filter((lesson) => lesson.project === sessionKey(id)).length,
             },
         };
     }
@@ -367,15 +801,50 @@ export class SessionCleanup {
     async plan(userId: string, ids: readonly unknown[]): Promise<SessionPlan[]> {
         this.#requireOwner(userId);
         const chosen = this.#ids(ids);
-        const readByForks = this.#readByForks(new Set(chosen.map(Number)));
         const docs = await this.#docs();
+        const sqlite = this.#app.sqliteDatabase();
+        const allConvIds: number[] = [];
+
+        for (const id of chosen) {
+            const meta = this.#app.sessionMeta(id);
+
+            if (meta !== undefined && meta.pip === undefined) {
+                for (const each of this.#app.conversationsOf(id)) {
+                    allConvIds.push(Number(each));
+                }
+            }
+        }
+
+        const dbBytesByConversation =
+            sqlite === undefined
+                ? undefined
+                : await estimateConversationBytesMap(sqlite.db, allConvIds).catch(() => undefined);
         const plans: SessionPlan[] = [];
 
         for (const id of chosen) {
-            const plan = await this.#plan(id, readByForks, docs);
+            const plan = await this.#plan(id, docs, { dbBytesByConversation });
 
             if (plan !== undefined) {
                 plans.push(plan);
+            }
+        }
+
+        const retention = await this.#retention(
+            new Set(plans.filter((plan) => !plan.blocked).map((plan) => plan.id)),
+        );
+
+        for (const plan of plans) {
+            for (const each of this.#app.conversationsOf(plan.id as unknown as ConversationId)) {
+                const uploads = await this.#flatFiles(
+                    "uploads",
+                    Number(each),
+                    plan.blocked ? "all" : retention(Number(each)),
+                ).catch(() => ({ ...noUploads(), kept: true }));
+
+                plan.uploads.bytes += uploads.bytes;
+                plan.uploads.removableBytes += uploads.removableBytes;
+                plan.uploads.retainedBytes += uploads.retainedBytes;
+                plan.uploads.kept ||= uploads.kept;
             }
         }
 
@@ -388,35 +857,60 @@ export class SessionCleanup {
         const user = this.#app.config.userById(userId)!;
         const outcomes: CleanupOutcome[] = [];
 
-        for (const id of this.#ids(ids)) {
-            const meta = this.#app.sessionMeta(id);
+        this.#manualOps++;
 
-            if (meta?.archived !== true || meta.pip !== undefined) {
-                outcomes.push({ id: Number(id), done: false, why: "It is not archived." });
-                continue;
+        try {
+            for (const id of this.#ids(ids)) {
+                const meta = this.#app.sessionMeta(id);
+
+                if (meta?.archived !== true || meta.pip !== undefined) {
+                    outcomes.push({ id: Number(id), done: false, why: "It is not archived." });
+                    continue;
+                }
+
+                if (hasPendingWorktreeRelease(meta)) {
+                    outcomes.push({
+                        id: Number(id),
+                        done: false,
+                        why: "Its worktree is awaiting automatic release recovery.",
+                    });
+                    continue;
+                }
+
+                if (meta.worktree === undefined) {
+                    outcomes.push({ id: Number(id), done: false, why: "It has no worktree." });
+                    continue;
+                }
+
+                let folder;
+
+                try {
+                    folder = this.#worktreeFolder(meta.worktree);
+                } catch (error) {
+                    outcomes.push({ id: Number(id), done: false, why: describe(error) });
+                    continue;
+                }
+
+                if (folder !== undefined && (await hasIgnoredEnv(folder).catch(() => true))) {
+                    outcomes.push({ id: Number(id), done: false, why: ENV_STAYS });
+                    continue;
+                }
+
+                const bytes = folder === undefined ? 0 : await sizeOf(folder);
+
+                try {
+                    if (this.#worktreeFolder(meta.worktree) !== folder) {
+                        throw new Error("The worktree changed during cleanup.");
+                    }
+
+                    await this.#app.commands.removeWorktree(id, user, false);
+                    outcomes.push({ id: Number(id), done: true, bytes });
+                } catch (error) {
+                    outcomes.push({ id: Number(id), done: false, why: describe(error) });
+                }
             }
-
-            if (meta.worktree === undefined) {
-                outcomes.push({ id: Number(id), done: false, why: "It has no worktree." });
-                continue;
-            }
-
-            if (
-                existsSync(meta.worktree.path) &&
-                (await hasIgnoredEnv(meta.worktree.path).catch(() => true))
-            ) {
-                outcomes.push({ id: Number(id), done: false, why: ENV_STAYS });
-                continue;
-            }
-
-            const bytes = await sizeOf(meta.worktree.path);
-
-            try {
-                await this.#app.commands.removeWorktree(id, user, false);
-                outcomes.push({ id: Number(id), done: true, bytes });
-            } catch (error) {
-                outcomes.push({ id: Number(id), done: false, why: describe(error) });
-            }
+        } finally {
+            this.#manualOps--;
         }
 
         return outcomes;
@@ -424,56 +918,310 @@ export class SessionCleanup {
 
     /** Each is checked again first: one that cannot go now stays, with why. */
     async remove(userId: string, ids: readonly unknown[]): Promise<CleanupOutcome[]> {
+        return (await this.removeWithStats(userId, ids)).outcomes;
+    }
+
+    /** Starts a background session-removal job so large batches never hit proxy timeouts. */
+    startRemove(userId: string, ids: readonly unknown[]): CleanupJob {
         this.#requireOwner(userId);
 
-        const depth = (id: ConversationId) => {
-            let count = 0;
+        if (this.#isJobRunning()) {
+            throw new HttpError(409, "A session cleanup job is already running.");
+        }
 
-            for (let at = this.#app.forkedFrom(id); at !== undefined && count < 64; count++) {
-                at = this.#app.forkedFrom(at.id as unknown as ConversationId);
-            }
-
-            return count;
+        const validated = this.#ids(ids);
+        const job: CleanupJob = {
+            id: randomUUID(),
+            kind: "remove",
+            phase: "removing",
+            detail: `Removing 0 of ${validated.length} ${validated.length === 1 ? "session" : "sessions"}…`,
+            completed: 0,
+            total: validated.length,
+            removedCount: 0,
+            failedCount: 0,
+            fileBytesFreed: 0,
+            startedAt: Date.now(),
         };
 
-        // Forks before the sessions they came from: a parent's uploads go only once no fork that stays reads them.
-        const named = this.#ids(ids);
-        const chosen = [...named].sort((a, b) => depth(b) - depth(a));
-        const removed = new Set<number>();
-        const outcomes = new Map<number, CleanupOutcome>();
+        this.#job = job;
+        void this.#runRemoveWithProgress(userId, validated, job)
+            .then(() => {
+                job.phase = "done";
+                job.detail =
+                    job.failedCount === 0
+                        ? `Removed ${job.removedCount} ${job.removedCount === 1 ? "session" : "sessions"}.`
+                        : `Removed ${job.removedCount} ${job.removedCount === 1 ? "session" : "sessions"}; ${job.failedCount} stayed.`;
+                job.finishedAt = Date.now();
+            })
+            .catch((error: unknown) => {
+                job.phase = "failed";
+                job.error = describe(error);
+                job.detail = job.error;
+                job.finishedAt = Date.now();
+            });
 
-        for (const id of chosen) {
-            let outcome: CleanupOutcome;
+        return { ...job };
+    }
 
+    /** Removes the chosen sessions and deletes Pocket's own files (SQLite purge runs only before Harness opens on restart). */
+    async removeWithStats(userId: string, ids: readonly unknown[]): Promise<RemoveResult> {
+        this.#requireOwner(userId);
+
+        return this.#runRemoveWithProgress(userId, this.#ids(ids));
+    }
+
+    async #runRemoveWithProgress(
+        userId: string,
+        named: readonly ConversationId[],
+        job?: CleanupJob,
+    ): Promise<RemoveResult> {
+        this.#manualOps++;
+
+        try {
+            await this.#resuming?.catch(() => undefined);
+
+            const depth = (id: ConversationId) => {
+                let count = 0;
+
+                for (let at = this.#app.forkedFrom(id); at !== undefined && count < 64; count++) {
+                    at = this.#app.forkedFrom(at.id as unknown as ConversationId);
+                }
+
+                return count;
+            };
+
+            // Forks before the sessions they came from: a parent's uploads go only once no fork that stays reads them.
+            const chosen = [...named].sort((a, b) => depth(b) - depth(a));
+            const removed = new Set<number>();
+            const outcomes = new Map<number, CleanupOutcome>();
+            const emptyDocs = { hooks: [], watches: [], shares: [], links: [], lessons: [] };
+
+            for (let index = 0; index < chosen.length; index++) {
+                const id = chosen[index]!;
+                let outcome: CleanupOutcome;
+
+                try {
+                    outcome = await this.#removeOne(
+                        userId,
+                        id,
+                        new Set([...removed, Number(id)]),
+                        emptyDocs,
+                    );
+                } catch (error) {
+                    outcome = { id: Number(id), done: false, why: describe(error) };
+                }
+
+                if (outcome.done) {
+                    removed.add(Number(id));
+                }
+
+                outcomes.set(Number(id), outcome);
+
+                if (job !== undefined) {
+                    job.completed = index + 1;
+
+                    if (outcome.done) {
+                        job.removedCount++;
+                        job.fileBytesFreed += outcome.bytes ?? 0;
+                    } else {
+                        job.failedCount++;
+                        job.firstError ??= outcome.why;
+                    }
+
+                    job.detail = `Removing ${job.completed} of ${job.total} ${job.total === 1 ? "session" : "sessions"}…`;
+
+                    // Yield periodically so job-status polls and WebSocket heartbeats stay responsive on big batches.
+                    if ((index + 1) % 5 === 0) {
+                        await yieldTurn();
+                    }
+                }
+            }
+
+            if (removed.size > 0) {
+                if (job !== undefined) {
+                    job.phase = "releasing";
+                    job.detail = "Cleaning up retained uploads and artifact assets…";
+                    await yieldTurn();
+                }
+
+                startAssetSweep(this.#app);
+                await this.#releaseUploads().catch((error: unknown) =>
+                    this.#app.log(`Kept uploads could not be checked: ${describe(error)}`),
+                );
+            }
+
+            return {
+                outcomes: named.map((id) => outcomes.get(Number(id))!),
+            };
+        } finally {
+            this.#manualOps--;
+        }
+    }
+
+    async #eligibleForPurge(): Promise<{
+        eligible: Record<string, number[]>;
+        retainedByForks: number;
+    }> {
+        const sessions = (await this.#app.harness.snapshot(SessionsDoc, context))?.items ?? {};
+        const items = (await this.#app.harness.snapshot(DeletedDoc, context))?.items ?? {};
+        const unpurged = Object.entries(items).filter(
+            ([, record]) => record.done !== undefined && record.purged === undefined,
+        );
+
+        // Identify removed sessions still in the fork ancestry of any surviving session.
+        const retained = new Set<string>();
+
+        for (const meta of Object.values(sessions)) {
+            let link = meta.forkedFrom;
+            const seen = new Set<number>();
+
+            while (link !== undefined && !seen.has(link.id)) {
+                seen.add(link.id);
+                const key = String(link.id);
+
+                if (items[key] !== undefined && items[key]!.purged === undefined) {
+                    retained.add(key);
+                }
+
+                link = (sessions[key] ?? items[key])?.forkedFrom;
+            }
+        }
+
+        const eligible: Record<string, number[]> = {};
+        let retainedByForks = 0;
+
+        for (const [key, record] of unpurged) {
+            if (retained.has(key)) {
+                retainedByForks++;
+            } else if (record.conversations.length > 0) {
+                eligible[key] = [...record.conversations];
+            }
+        }
+
+        return { eligible, retainedByForks };
+    }
+
+    /** Current database disk usage, removed sessions awaiting purge, and any scheduled startup maintenance. */
+    async storageStatus(userId: string): Promise<StorageStatus> {
+        this.#requireOwner(userId);
+        const sqlite = this.#app.sqliteDatabase();
+        const stats =
+            sqlite === undefined
+                ? {
+                      fileBytes: 0,
+                      freeBytes: 0,
+                      availableBytes: 0,
+                      estimatedCompactBytes: 0,
+                      largeDatabase: false,
+                  }
+                : await databaseStats(sqlite.db, sqlite.path);
+        const { eligible, retainedByForks } = await this.#eligibleForPurge();
+        const pending = readPendingPurge(this.#app.dataDir);
+        const last = readLastPurge(this.#app.dataDir);
+
+        return {
+            fileBytes: stats.fileBytes,
+            freeBytes: stats.freeBytes,
+            availableBytes: stats.availableBytes,
+            estimatedCompactBytes: stats.estimatedCompactBytes,
+            largeDatabase: stats.largeDatabase,
+            pendingPurge: Object.keys(eligible).length,
+            retainedByForks,
+            scheduledPurge:
+                pending === undefined
+                    ? null
+                    : {
+                          sessions: Object.keys(pending.groups).length,
+                          compact: pending.compact,
+                          requestedAt: pending.requestedAt,
+                      },
+            lastPurge:
+                last === undefined
+                    ? null
+                    : {
+                          completedAt: last.completedAt,
+                          purgedSessions: last.purgedKeys.length,
+                          keptForForks: last.keptKeys.length,
+                          compacted: last.compacted,
+                          freedBytes: last.freedBytes,
+                          afterBytes: last.afterBytes,
+                          ...(last.error === undefined ? {} : { error: last.error }),
+                      },
+        };
+    }
+
+    /**
+     * Schedules a pre-open SQLite purge (and optional `VACUUM`) for the next server restart.
+     * Nothing is deleted from SQLite while Pi Durable's `Harness` is open.
+     */
+    async schedulePurge(
+        userId: string,
+        options: { compact?: boolean } = {},
+    ): Promise<ScheduledPurgeSummary> {
+        this.#requireOwner(userId);
+        await this.#resuming?.catch(() => undefined);
+
+        const compact = options.compact === true;
+        const { eligible } = await this.#eligibleForPurge();
+        const sessions = Object.keys(eligible).length;
+
+        if (sessions === 0 && !compact) {
+            throw new HttpError(400, "There are no removed sessions waiting to be purged.");
+        }
+
+        const sqlite = this.#app.sqliteDatabase();
+
+        if (sqlite === undefined) {
+            throw new HttpError(409, "The database is not open.");
+        }
+
+        if (compact) {
             try {
-                outcome = await this.#removeOne(userId, id, new Set([...removed, Number(id)]));
+                await checkCompactSpace(sqlite.db, sqlite.path);
             } catch (error) {
-                outcome = { id: Number(id), done: false, why: describe(error) };
+                throw new HttpError(409, describe(error));
             }
-
-            if (outcome.done) {
-                removed.add(Number(id));
-            }
-
-            outcomes.set(Number(id), outcome);
         }
 
-        if (removed.size > 0) {
-            await this.#releaseUploads().catch((error: unknown) =>
-                this.#app.log(`Kept uploads could not be checked: ${describe(error)}`),
-            );
-        }
+        const requestedAt = Date.now();
+        const nextSeq = await durableNextSeq(sqlite.db);
 
-        return named.map((id) => outcomes.get(Number(id))!);
+        writePendingPurge(this.#app.dataDir, {
+            version: 1,
+            requestedAt,
+            requestedBy: userId,
+            compact,
+            groups: eligible,
+            nextSeq,
+        });
+
+        return { sessions, compact, requestedAt };
+    }
+
+    /** Cancels a scheduled startup database purge before the server restarts. */
+    cancelPurge(userId: string): { cancelled: boolean } {
+        this.#requireOwner(userId);
+
+        return { cancelled: clearPendingPurge(this.#app.dataDir) };
     }
 
     async #removeOne(
         userId: string,
         id: ConversationId,
         leaving: ReadonlySet<number>,
+        emptyDocs: {
+            hooks: { target: number }[];
+            watches: { target: number }[];
+            shares: { conversation: string }[];
+            links: { conversation?: number }[];
+            lessons: { project?: string }[];
+        },
     ): Promise<CleanupOutcome> {
         const app = this.#app;
-        const plan = await this.#plan(id, this.#readByForks(leaving), await this.#docs());
+        // The worktree the plan sees: one handed to this session (a removal of the session it shares with) while the
+        // plan ran would go unseen.
+        const seen = app.sessionMeta(id)?.worktree?.path;
+        const plan = await this.#plan(id, emptyDocs, { fast: true });
 
         if (plan === undefined) {
             return { id: Number(id), done: false, why: "There is no such session." };
@@ -483,12 +1231,11 @@ export class SessionCleanup {
             return { id: Number(id), done: false, why: plan.blocked };
         }
 
-        const tree = app.conversationsOf(id).map(Number);
+        const conversations = app.conversationsOf(id);
+        const tree = conversations.map(Number);
         const numbers = new Set(tree);
-        const worktree =
-            plan.worktree?.state === "clean" ? app.sessionMeta(id)?.worktree : undefined;
         const watchTasks: TaskId[] = [];
-        let keepUploads = false;
+        const heirs: { id: number; worktree: Worktree }[] = [];
 
         // The plan took a while (sizes): a run that started meanwhile keeps the session.
         if (tree.some((each) => app.isBusy(each as unknown as ConversationId))) {
@@ -496,6 +1243,7 @@ export class SessionCleanup {
         }
 
         await app.harness.commit(async (tx) => {
+            heirs.length = 0;
             const sessions = await tx.doc(SessionsDoc);
             const meta = sessions.items[String(id)];
 
@@ -503,21 +1251,85 @@ export class SessionCleanup {
                 throw new HttpError(409, "It is not archived.");
             }
 
+            if (hasPendingWorktreeRelease(meta)) {
+                throw new HttpError(409, "Its worktree is awaiting automatic release recovery.");
+            }
+
+            const deleted = await tx.doc(DeletedDoc);
+            // A fork can finish while the plan runs. Include it before queuing any removal.
+            const retention = uploadRetention(sessions.items, deleted.items, leaving);
+
+            const keepUploads = tree.filter((each) => retention(each) !== undefined);
+
+            if (meta.worktree?.path !== seen) {
+                throw new HttpError(409, "The session worktree changed during cleanup.");
+            }
+
+            const clean = plan.worktree?.state === "clean" ? meta.worktree : undefined;
+
+            if (
+                clean !== undefined &&
+                (clean.path !== plan.worktree?.path || clean.branch !== plan.worktree.branch)
+            ) {
+                throw new HttpError(409, "The session worktree changed during cleanup.");
+            }
+
+            // Sessions that work in its worktree (a fork without one of its own), made before the plan or while it ran:
+            // the worktree stays, and the oldest of them owns it from now on, in this same commit, so a stop never
+            // leaves it with no owner or with two. The last of them to go removes it.
+            const own = meta.worktree;
+            const sharers =
+                own === undefined || (clean === undefined && plan.worktree?.state !== "shared")
+                    ? []
+                    : this.#sharers(sessions.items, own, numbers);
+            const heir = sharers.find(([, other]) => canInheritWorktree(other));
+
+            if (sharers.length > 0 && own !== undefined) {
+                if (heir === undefined) {
+                    throw new HttpError(409, NO_ELIGIBLE_HEIR);
+                }
+
+                heir[1].worktree = { ...own };
+                delete heir[1].worktreeAutoRelease;
+                delete heir[1].worktreeReleaseHandoff;
+                heirs.push({ id: Number(heir[0]), worktree: { ...own } });
+            }
+
+            // The plan kept the worktree for sessions that work in it, and none is left now (removed meanwhile): the plan
+            // skipped the checks a removal of the worktree needs. It is planned again.
+            if (plan.worktree?.state === "shared" && sharers.length === 0) {
+                throw new HttpError(409, "The session worktree changed during cleanup.");
+            }
+
+            const worktree = sharers.length > 0 ? undefined : clean;
+
+            const folders: NonNullable<RemovedSession["folders"]> = { uploads: {}, background: {} };
+
+            for (const each of tree) {
+                const name = String(each);
+
+                folders.uploads[name] = app.managedStorage.capture("uploads", name);
+                folders.background[name] = app.managedStorage.capture("background", name);
+            }
+
+            if (worktree !== undefined) {
+                folders.worktree = app.managedStorage.captureWorktree(worktree.path);
+            }
+
             delete sessions.items[String(id)];
-            // From this transaction: a fork made while the plan ran reads these uploads too.
-            keepUploads = this.#readByForks(leaving, sessions.items).has(Number(id));
             const record: RemovedSession = {
                 ...(meta.title === undefined ? {} : { title: meta.title }),
                 cwd: meta.cwd,
                 ...(meta.forkedFrom === undefined ? {} : { forkedFrom: meta.forkedFrom }),
                 conversations: tree,
+                folders,
                 by: userId,
                 at: Date.now(),
                 ...(worktree === undefined ? {} : { worktree }),
-                ...(keepUploads ? { keepUploads: [Number(id)] } : {}),
+                ...(keepUploads.length === 0 ? {} : { keepUploads }),
             };
 
-            (await tx.doc(DeletedDoc)).items[String(id)] = record;
+            deleted.items[String(id)] = record;
             const hooks = await tx.doc(HooksDoc);
 
             for (const [key, hook] of Object.entries(hooks.items)) {
@@ -535,12 +1347,8 @@ export class SessionCleanup {
                 }
             }
 
-            const shares = await tx.doc(ArtifactSharesDoc);
-
-            for (const [key, share] of Object.entries(shares.items)) {
-                if (numbers.has(Number(share.conversation))) {
-                    delete shares.items[key];
-                }
+            for (const conversation of conversations) {
+                await retireArtifacts(tx, conversation, null);
             }
 
             const links = await tx.doc(PublicLinksDoc);
@@ -564,26 +1372,33 @@ export class SessionCleanup {
             await app.harness.abortTask(task, context).catch(() => undefined);
         }
 
-        const record = (await app.harness.snapshot(DeletedDoc, context))?.items[String(id)];
+        const by = app.config.userById(userId);
 
-        if (record !== undefined) {
-            await this.#finish(id, record);
+        for (const heir of heirs) {
+            this.autoWorktreeCleanup.cancelCompletionRelease(heir.id as unknown as ConversationId);
+
+            if (by !== undefined) {
+                await app.collab
+                    .activity(
+                        heir.id as unknown as ConversationId,
+                        by,
+                        `now has the worktree on ${heir.worktree.branch}: the session it came from was removed, and this one works in it`,
+                        false,
+                    )
+                    .catch(() => undefined);
+            }
         }
 
-        const worktreeGone = worktree !== undefined && !existsSync(worktree.path);
+        const record = (await app.harness.snapshot(DeletedDoc, context))?.items[String(id)];
 
-        return {
-            id: Number(id),
-            done: true,
-            bytes:
-                (worktreeGone ? plan.worktree!.bytes : 0) +
-                (keepUploads ? 0 : plan.uploads.bytes) +
-                plan.logs,
-        };
+        const bytes = record === undefined ? 0 : await this.#finish(id, record);
+
+        return { id: Number(id), done: true, bytes };
     }
 
     /** Each step can run again: a restart runs what is left. */
-    async #finish(id: ConversationId, record: RemovedSession): Promise<void> {
+    async #finish(id: ConversationId, record: RemovedSession): Promise<number> {
+        let bytes = 0;
         const app = this.#app;
         const left: string[] = [];
 
@@ -591,6 +1406,11 @@ export class SessionCleanup {
             try {
                 await run();
             } catch (error) {
+                // A stop cut it off: the removal stays open, and the next start goes on (`resume`).
+                if (app.commands.stopping) {
+                    throw error;
+                }
+
                 left.push(`${what}: ${describe(error)}`);
             }
         };
@@ -619,30 +1439,92 @@ export class SessionCleanup {
 
         await step("its PR watch", () => app.watches.stop(id));
 
-        if (record.worktree !== undefined) {
-            await step(`its worktree ${record.worktree.path}`, async () => {
-                // One may have come since the plan, or before a restart.
-                if (
-                    existsSync(record.worktree!.path) &&
-                    (await hasIgnoredEnv(record.worktree!.path).catch(() => true))
-                ) {
+        const tree = record.worktree;
+
+        if (tree !== undefined) {
+            await step(`its worktree ${tree.path}`, async () => {
+                const checkedFolder = () =>
+                    app.managedStorage.verifiedWorktreeFolder(tree.path, record.folders?.worktree);
+                const folder = checkedFolder();
+
+                if (folder === undefined) {
+                    return;
+                }
+
+                if (await hasIgnoredEnv(folder).catch(() => true)) {
                     throw new Error(ENV_STAYS);
                 }
 
-                await removeWorktree(record.worktree!, false);
+                const size = await sizeOf(folder);
+                let gone = false;
+                let handed = false;
+
+                // As Remove worktree does: never at the same time as a removal of a worktree made from this one. It waits
+                // for one, and then a session may work in the worktree (a fork whose own worktree went sends it back
+                // here): that session gets it, as at the removal's commit, and the folder stays.
+                await app.commands.whileRemoving(
+                    tree,
+                    async () => {
+                        handed = await this.#handOver(id, tree);
+
+                        if (handed) {
+                            return;
+                        }
+
+                        await removeWorktree(tree, false, () => {
+                            if (checkedFolder() === folder) {
+                                return;
+                            }
+
+                            // Gone, with nothing in its place: another removal (Remove worktree) took it first.
+                            if (!present(tree.path)) {
+                                gone = true;
+
+                                return;
+                            }
+
+                            throw new Error("The worktree changed during cleanup.");
+                        });
+                    },
+                    { again: true },
+                );
+
+                if (!gone && !handed) {
+                    bytes += size;
+                }
             });
         }
 
-        for (const each of record.conversations) {
-            if (!(record.keepUploads ?? []).includes(each)) {
-                await step("its uploads", () =>
-                    rm(this.#uploads(each), { recursive: true, force: true }),
-                );
-            }
+        const retention = await this.#retention(new Set());
+        const kept: number[] = [];
 
-            await step("its background logs", () =>
-                rm(this.#logs(each), { recursive: true, force: true }),
-            );
+        const removed = (size: number) => {
+            bytes += size;
+        };
+
+        for (const each of record.conversations) {
+            // Leave the root queued if its guard or a filesystem operation fails.
+            kept.push(each);
+            await step("its uploads", async () => {
+                const uploads = await this.#flatFiles("uploads", each, retention(each), {
+                    proof: record.folders?.uploads?.[String(each)],
+                    removed,
+                });
+
+                if (!uploads.kept) {
+                    kept.pop();
+                }
+            });
+            await step("its background logs", async () => {
+                const logs = await this.#flatFiles("background", each, undefined, {
+                    proof: record.folders?.background?.[String(each)],
+                    removed,
+                });
+
+                if (logs.kept) {
+                    throw new Error("Its background logs have an unexpected layout.");
+                }
+            });
         }
 
         if (left.length > 0) {
@@ -655,28 +1537,101 @@ export class SessionCleanup {
             if (item !== undefined) {
                 item.done = Date.now();
 
+                if (kept.length > 0) {
+                    item.keepUploads = kept;
+                } else {
+                    delete item.keepUploads;
+                }
+
                 if (left.length > 0) {
                     item.left = left;
                 }
             }
         }, context);
+
+        return bytes;
+    }
+
+    /**
+     * Give a removed session's worktree to the oldest session that works in it now and has none of its own, in one commit
+     * with the removal record, which then no longer holds it. True when it was handed over; a worktree that sessions work
+     * in but none can take stays with a note.
+     */
+    async #handOver(id: ConversationId, tree: Worktree): Promise<boolean> {
+        const app = this.#app;
+        let heir: number | undefined;
+
+        await app.harness.commit(async (tx) => {
+            heir = undefined;
+            const sessions = await tx.doc(SessionsDoc);
+            const sharers = this.#sharers(sessions.items, tree, new Set());
+
+            if (sharers.length === 0) {
+                return;
+            }
+
+            const next = sharers.find(([, other]) => canInheritWorktree(other));
+
+            if (next === undefined) {
+                throw new Error(
+                    "Sessions that cannot take ownership of this worktree still work in it.",
+                );
+            }
+
+            next[1].worktree = { ...tree };
+            delete next[1].worktreeAutoRelease;
+            delete next[1].worktreeReleaseHandoff;
+            heir = Number(next[0]);
+            const item = (await tx.doc(DeletedDoc)).items[String(id)];
+
+            if (item !== undefined) {
+                delete item.worktree;
+                delete item.folders?.worktree;
+            }
+        }, context);
+
+        if (heir === undefined) {
+            return false;
+        }
+
+        this.autoWorktreeCleanup.cancelCompletionRelease(heir as unknown as ConversationId);
+        app.log(
+            `Session ${String(id)} was removed; session ${String(heir)} works in its worktree and has it now`,
+        );
+
+        return true;
     }
 
     /** Once no session that stays reads them. */
     async #releaseUploads(): Promise<void> {
         const items = (await this.#app.harness.snapshot(DeletedDoc, context))?.items ?? {};
-        const read = this.#readByForks(new Set());
+        const retention = await this.#retention(new Set());
 
         for (const [key, record] of Object.entries(items)) {
             const gone: number[] = [];
 
             for (const each of record.keepUploads ?? []) {
-                if (!read.has(each)) {
-                    await rm(this.#uploads(each), { recursive: true, force: true }).then(
-                        () => gone.push(each),
-                        (error: unknown) =>
-                            this.#app.log(`Uploads ${each} could not go: ${describe(error)}`),
-                    );
+                const proof = record.folders?.uploads?.[String(each)];
+
+                if (
+                    record.done === undefined ||
+                    !record.conversations.includes(each) ||
+                    proof === undefined
+                ) {
+                    continue;
+                }
+
+                try {
+                    const uploads = await this.#flatFiles("uploads", each, retention(each), {
+                        proof,
+                        removed: () => {},
+                    });
+
+                    if (!uploads.kept) {
+                        gone.push(each);
+                    }
+                } catch (error) {
+                    this.#app.log(`Uploads ${each} could not go: ${describe(error)}`);
                 }
             }
 
@@ -695,8 +1650,45 @@ export class SessionCleanup {
         }
     }
 
-    /** Also removes uploads that no fork reads any more. */
-    async resume(): Promise<void> {
+    /** Records `purged` timestamps in `DeletedDoc` for any rows purged before Pi Durable opened on this startup. */
+    async #syncLastStartupPurge(): Promise<void> {
+        const last = readLastPurge(this.#app.dataDir);
+
+        if (last === undefined || last.synced || last.purgedKeys.length === 0) {
+            return;
+        }
+
+        await this.#app.harness.commit(async (tx) => {
+            const doc = await tx.doc(DeletedDoc);
+
+            for (const key of last.purgedKeys) {
+                const item = doc.items[key];
+
+                if (item !== undefined && item.purged === undefined) {
+                    item.purged = last.completedAt;
+                }
+            }
+        }, context);
+        writeLastPurge(this.#app.dataDir, { ...last, synced: true });
+    }
+
+    /** Finishes crash-interrupted removals, releases uploads no fork reads, and records any pre-open startup purge. */
+    resume(): Promise<void> {
+        const work = this.#runResume();
+
+        this.#resuming = work;
+
+        return work.finally(() => {
+            if (this.#resuming === work) {
+                this.#resuming = undefined;
+            }
+        });
+    }
+
+    async #runResume(): Promise<void> {
+        await this.#syncLastStartupPurge().catch((error: unknown) =>
+            this.#app.log(`Could not record startup database purge: ${describe(error)}`),
+        );
         const items = (await this.#app.harness.snapshot(DeletedDoc, context))?.items ?? {};
 
         for (const [key, record] of Object.entries(items)) {

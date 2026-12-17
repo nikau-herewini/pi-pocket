@@ -1,29 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
     <head>
         <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-        <title>Pi Pocket: use the Pi coding agent from your phone or any browser</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Pi Pocket — Your Pi coding agent, from any browser</title>
         <meta
             name="description"
-            content="A Docker-hosted web app for the Pi coding agent. Use it from your phone or any browser, share sessions with other people, and let PiP look after your other sessions. Runs continue after a restart. Built on Pi Durable."
+            content="Run the Pi coding agent in Docker. Review diffs, approve commands and share live sessions from your phone or any browser. Built on Pi Durable."
         />
-        <meta name="theme-color" content="#111219" media="(prefers-color-scheme: dark)" />
-        <meta name="theme-color" content="#f7f8fb" media="(prefers-color-scheme: light)" />
+        <meta name="theme-color" content="#0e0e14" />
         <link rel="canonical" href="https://nikau-herewini.github.io/pi-pocket/" />
         <link rel="icon" href="icon.svg" type="image/svg+xml" />
         <link rel="preload" href="fonts/Geist.woff2" as="font" type="font/woff2" crossorigin />
-        <link rel="stylesheet" href="style.css" />
+        <link rel="stylesheet" href="ds/tokens.css" />
+        <link rel="stylesheet" href="home.css" />
+        <script src="main.js" defer></script>
 
         <meta property="og:type" content="website" />
         <meta property="og:site_name" content="Pi Pocket" />
-        <meta
-            property="og:title"
-            content="Pi Pocket: use the Pi coding agent from your phone or any browser"
-        />
+        <meta property="og:title" content="Pi Pocket — Your Pi coding agent, from any browser" />
         <meta
             property="og:description"
-            content="A Docker-hosted web app for the Pi coding agent: shared sessions, an assistant for your other sessions, and runs that continue after a restart. Built on Pi Durable."
+            content="Run Pi in Docker. Review diffs, approve commands and share live sessions from your phone or any browser."
         />
         <meta property="og:url" content="https://nikau-herewini.github.io/pi-pocket/" />
         <meta property="og:image" content="https://nikau-herewini.github.io/pi-pocket/og.png" />
@@ -31,1198 +29,522 @@
         <meta property="og:image:height" content="630" />
         <meta
             property="og:image:alt"
-            content="Pi Pocket's icon and name, with the words: Pi, on your phone and any browser. Beside them, an iPhone shows a session where Lancet Guard waits for approval of git push."
+            content="Pi Pocket — Your Pi coding agent, from any browser. The same demo shipping fix on a computer and a phone."
         />
         <meta name="twitter:card" content="summary_large_image" />
     </head>
-    <body>
+    <body id="top">
         <a class="skip" href="#main">Skip to content</a>
-
-        <header class="nav">
-            <div class="wrap">
-                <a class="logo" href="#top" aria-label="Pi Pocket home"
-                    ><img src="icon.svg" alt="" width="26" height="26" />Pi Pocket</a
+        <header>
+            <nav class="wrap" aria-label="Main">
+                <a class="brand" href="#top"
+                    ><img src="icon.svg" width="36" height="36" alt="" />Pi Pocket</a
                 >
-                <nav class="nav-links" aria-label="Sections">
-                    <a href="#sharing">Sharing</a>
-                    <a href="#pip">PiP</a>
-                    <a href="#features">Features</a>
-                    <a href="#security">Security</a>
-                    <a href="#get-started">Install</a>
-                    <span class="nav-sep" aria-hidden="true"></span>
-                    <a class="nav-guide" href="engineering.html">Engineering</a>
-                    <a class="nav-guide" href="docs/">Docs</a>
-                </nav>
-                <a class="btn btn-sm" href="https://github.com/nikau-herewini/pi-pocket">
-                    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <a class="wide" href="#features">Features</a>
+                <a class="wide" href="engineering.html">Engineering</a>
+                <a class="wide" href="#security">Security</a>
+                <a class="wide" href="#get-started">Install</a>
+                <a href="docs/">Docs</a>
+                <a
+                    class="repo"
+                    href="https://github.com/nikau-herewini/pi-pocket"
+                    aria-label="GitHub repository"
+                >
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path
-                            d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"
+                            d="M12 0a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.3 1.8 1.3 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6A4.6 4.6 0 0 1 5.6 8c-.1-.3-.6-1.6.1-3.3 0 0 1-.3 3.3 1.3a11.6 11.6 0 0 1 6 0c2.3-1.6 3.3-1.3 3.3-1.3.7 1.7.2 3 .1 3.3.8 1 1.3 2 1.3 3.4 0 4.6-2.8 5.6-5.5 6 .5.4.8 1.1.8 2.1v3.3c0 .4.2.7.8.6A12 12 0 0 0 12 0Z"
                         />
                     </svg>
-                    GitHub
+                    <span>GitHub</span>
                 </a>
-            </div>
-        </header>
-
-        <main id="main">
-            <!-- Hero -->
-            <section class="hero" id="top">
-                <div class="wrap">
+                <details class="menu">
+                    <summary aria-label="Menu">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M2 7h20M2 17h20" />
+                        </svg>
+                    </summary>
                     <div>
-                        <a class="badge" href="https://earendil.com/posts/pi-durable/"
-                            ><b>v0.30.1</b>Built on Pi Durable →</a
-                        >
-                        <h1>Pi, on your phone.<br /><span class="grad">And any browser.</span></h1>
-                        <p class="lead">
-                            Pi Pocket is a Docker-hosted web app for the Pi coding agent. Start a
-                            run from anywhere, share it with the people you work with, and let it
-                            keep going when the server restarts.
-                        </p>
-                        <div class="cta">
-                            <a class="btn btn-primary" href="#get-started">Get started</a>
-                            <a class="btn" href="https://github.com/nikau-herewini/pi-pocket"
-                                >View on GitHub</a
+                        <a href="#features">Features</a>
+                        <a href="engineering.html">Engineering</a>
+                        <a href="#security">Security</a>
+                        <a href="#get-started">Install</a>
+                    </div>
+                </details>
+            </nav>
+        </header>
+        <main id="main">
+            <section class="hero wrap">
+                <div class="intro">
+                    <p class="eyebrow">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M3 5l7 7-7 7M13 18h9" /></svg
+                        >Self-hosted · Open source
+                    </p>
+                    <h1>Your coding agent,<br /><span>in your pocket.</span></h1>
+                    <p class="lead">
+                        Pi Pocket runs the Pi coding agent in Docker. Review a diff, approve a
+                        command or steer the session from your phone or any browser.
+                    </p>
+                    <div class="actions">
+                        <a class="primary" href="#get-started"
+                            >Get started
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M12 3v18m-7-7 7 7 7-7" /></svg
+                        ></a>
+                        <div class="command">
+                            <code id="install-cmd">docker compose up -d --no-build</code>
+                            <button
+                                type="button"
+                                data-copy="install-cmd"
+                                aria-label="Copy Docker Compose start command"
+                                hidden
                             >
-                        </div>
-                        <div class="install">
-                            <span class="prompt">$</span>
-                            <code id="install-cmd"
-                                >docker pull ghcr.io/nikau-herewini/pi-pocket:latest</code
-                            >
-                            <button class="copy" type="button" data-copy="#install-cmd">
-                                Copy
+                                <svg viewBox="0 0 24 24" aria-hidden="true">
+                                    <rect x="8" y="8" width="13" height="13" rx="2" />
+                                    <path d="M16 5V4q0-2-2-2H4Q2 2 2 4v10q0 2 2 2h1" />
+                                </svg>
                             </button>
-                        </div>
-                        <p class="note">
-                            The image pull downloads this rolling fork. See the
-                            <a href="docs/docker/#published-images">container setup instructions</a>
-                            to start it with persistent data.
-                        </p>
-                        <div class="facts">
-                            <span>Self-hosted</span>
-                            <span>Uses Pi's sign-ins</span>
-                            <span>Rolling main · no versioned releases</span>
-                            <span>Docker runtime · phone-friendly browser</span>
-                            <span>MIT license</span>
+                            <span role="status"></span>
                         </div>
                     </div>
-
-                    <div class="hero-stage">
-                        <figure class="phone pixel back">
-                            <div class="phone-body">
-                                <div class="phone-screen">
-                                    <img
-                                        src="shots/sessions-phone.webp"
-                                        width="824"
-                                        height="1830"
-                                        alt="The session list on an Android phone. One session is working, one waits for approval, and one is done."
-                                    />
-                                    <div class="status" aria-hidden="true">
-                                        <span>9:41</span>
-                                        <span class="icons">
-                                            <svg viewBox="0 0 16 12" fill="currentColor">
-                                                <path
-                                                    d="M8 12 0 3.4A11.6 11.6 0 0 1 8 0a11.6 11.6 0 0 1 8 3.4Z"
-                                                />
-                                            </svg>
-                                            <svg viewBox="0 0 12 12" fill="currentColor">
-                                                <path d="M12 0v12H0Z" />
-                                            </svg>
-                                            <svg viewBox="0 0 22 11" fill="currentColor">
-                                                <rect
-                                                    x="0.6"
-                                                    y="0.6"
-                                                    width="19"
-                                                    height="9.8"
-                                                    rx="3"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    stroke-opacity="0.45"
-                                                    stroke-width="1.2"
-                                                />
-                                                <rect x="2" y="2" width="13" height="7" rx="1.8" />
-                                                <rect
-                                                    x="20.4"
-                                                    y="3.5"
-                                                    width="1.4"
-                                                    height="4"
-                                                    rx="0.7"
-                                                />
-                                            </svg>
-                                        </span>
-                                    </div>
-                                    <span class="camera" aria-hidden="true"></span>
-                                    <span class="home-bar" aria-hidden="true"></span>
-                                </div>
-                            </div>
-                            <span class="keys" aria-hidden="true"><i></i><i></i></span>
-                        </figure>
-
-                        <figure class="phone iphone front">
-                            <div class="phone-body">
-                                <div class="phone-screen">
-                                    <img
-                                        src="shots/session-phone.webp"
-                                        width="804"
-                                        height="1748"
-                                        alt="Pi Pocket on an iPhone. Pi has fixed a sign-in redirect loop that Alex asked about. Riley asked it to push the branch, and Lancet Guard waits for someone to allow or deny git push. The line under the message box shows 3 people here and guard on."
-                                    />
-                                    <div class="status" aria-hidden="true">
-                                        <span>9:41</span>
-                                        <span class="icons">
-                                            <svg viewBox="0 0 18 12" fill="currentColor">
-                                                <rect x="0" y="8" width="3" height="4" rx="0.8" />
-                                                <rect
-                                                    x="5"
-                                                    y="5.5"
-                                                    width="3"
-                                                    height="6.5"
-                                                    rx="0.8"
-                                                />
-                                                <rect x="10" y="3" width="3" height="9" rx="0.8" />
-                                                <rect x="15" y="0" width="3" height="12" rx="0.8" />
-                                            </svg>
-                                            <svg viewBox="0 0 16 12" fill="currentColor">
-                                                <path
-                                                    d="M8 2.3c2.3 0 4.4.9 6 2.4l1.3-1.3A10.4 10.4 0 0 0 8 .4 10.4 10.4 0 0 0 .7 3.4L2 4.7a8.6 8.6 0 0 1 6-2.4Zm0 3.5c1.4 0 2.6.5 3.5 1.4l1.3-1.3A6.9 6.9 0 0 0 8 3.9a6.9 6.9 0 0 0-4.8 2L4.5 7.2c.9-.9 2.1-1.4 3.5-1.4Zm0 3.4c.5 0 .9.2 1.2.5L8 11 6.8 9.7c.3-.3.7-.5 1.2-.5Z"
-                                                />
-                                            </svg>
-                                            <svg viewBox="0 0 27 13" fill="currentColor">
-                                                <rect
-                                                    x="0.5"
-                                                    y="0.5"
-                                                    width="23"
-                                                    height="12"
-                                                    rx="3.8"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    stroke-opacity="0.4"
-                                                />
-                                                <rect x="2" y="2" width="17" height="9" rx="2.4" />
-                                                <path
-                                                    d="M25 4.5v4c.8-.3 1.4-1.1 1.4-2s-.6-1.7-1.4-2Z"
-                                                />
-                                            </svg>
-                                        </span>
-                                    </div>
-                                    <span class="island" aria-hidden="true"></span>
-                                    <span class="home-bar" aria-hidden="true"></span>
-                                </div>
-                            </div>
-                            <span class="keys" aria-hidden="true"
-                                ><i></i><i></i><i></i><i></i><i></i
-                            ></span>
-                        </figure>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Why -->
-            <section class="section">
-                <div class="wrap">
-                    <div class="pillars">
-                        <div class="pillar reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <rect x="6" y="2.5" width="12" height="19" rx="3" />
-                                    <path d="M11 18.5h2" />
-                                </svg>
-                            </div>
-                            <h3>Made for phones</h3>
-                            <p>
-                                What you use most is a thumb's reach away, and back closes what
-                                opened last. Push notifications, dictation, and an icon on your home
-                                screen.
-                            </p>
-                        </div>
-                        <div class="pillar reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <circle cx="9" cy="8" r="3.5" />
-                                    <path d="M2.5 20.5c.7-3.6 3.3-5.8 6.5-5.8s5.8 2.2 6.5 5.8" />
-                                    <path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6" />
-                                    <path d="M18 15c1.8.8 3 2.7 3.5 5.5" />
-                                </svg>
-                            </div>
-                            <h3>Built to share</h3>
-                            <p>
-                                Invite people, or open a session on all your devices. Everyone sees
-                                the run as it happens, and can steer it or talk beside it.
-                            </p>
-                        </div>
-                        <div class="pillar reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5" />
-                                    <path d="M3.5 3.5v5h5" />
-                                    <path d="M12 7.5V12l3 2" />
-                                </svg>
-                            </div>
-                            <h3>Survives restarts</h3>
-                            <p>
-                                Every step is stored before it shows. Restart the server mid-run,
-                                and the work picks up where it stopped.
-                            </p>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Sharing -->
-            <section class="section" id="sharing">
-                <div class="wrap split flip">
-                    <div class="split-copy reveal">
-                        <span class="kicker">Multiplayer</span>
-                        <h2>Share a session.</h2>
-                        <p>
-                            Everyone sees the run as it happens, and each message shows who sent it.
-                        </p>
-                        <ul class="points">
-                            <li>
-                                <b>Presence.</b> See who is here, and who is about to write to Pi.
-                            </li>
-                            <li>
-                                <b>Side chat.</b> Talk beside the run, where Pi does not see it.
-                                @mention people, quote a reply, or pass a message on to Pi.
-                            </li>
-                            <li>
-                                <b>Take turns.</b> One person drives; the others ask to. Anyone who
-                                can steer can still stop a run.
-                            </li>
-                            <li>
-                                <b>Invites.</b> A link, a QR code, or a short code. Let people steer
-                                or only view, in one session or all of them.
-                            </li>
-                        </ul>
-                    </div>
-                    <div class="media reveal">
-                        <figure class="phone iphone">
-                            <div class="phone-body">
-                                <div class="phone-screen">
-                                    <img
-                                        src="shots/chat-phone.webp"
-                                        width="804"
-                                        height="1748"
-                                        loading="lazy"
-                                        decoding="async"
-                                        alt="The People sheet on an iPhone, over the session. Alex, Sam, and Riley are in the session. In the chat, Alex mentions Riley about the cookie fix, Sam asks whether iOS has the same problem, and Alex answers."
-                                    />
-                                    <div class="status" aria-hidden="true">
-                                        <span>9:41</span>
-                                        <span class="icons">
-                                            <svg viewBox="0 0 18 12" fill="currentColor">
-                                                <rect x="0" y="8" width="3" height="4" rx="0.8" />
-                                                <rect
-                                                    x="5"
-                                                    y="5.5"
-                                                    width="3"
-                                                    height="6.5"
-                                                    rx="0.8"
-                                                />
-                                                <rect x="10" y="3" width="3" height="9" rx="0.8" />
-                                                <rect x="15" y="0" width="3" height="12" rx="0.8" />
-                                            </svg>
-                                            <svg viewBox="0 0 16 12" fill="currentColor">
-                                                <path
-                                                    d="M8 2.3c2.3 0 4.4.9 6 2.4l1.3-1.3A10.4 10.4 0 0 0 8 .4 10.4 10.4 0 0 0 .7 3.4L2 4.7a8.6 8.6 0 0 1 6-2.4Zm0 3.5c1.4 0 2.6.5 3.5 1.4l1.3-1.3A6.9 6.9 0 0 0 8 3.9a6.9 6.9 0 0 0-4.8 2L4.5 7.2c.9-.9 2.1-1.4 3.5-1.4Zm0 3.4c.5 0 .9.2 1.2.5L8 11 6.8 9.7c.3-.3.7-.5 1.2-.5Z"
-                                                />
-                                            </svg>
-                                            <svg viewBox="0 0 27 13" fill="currentColor">
-                                                <rect
-                                                    x="0.5"
-                                                    y="0.5"
-                                                    width="23"
-                                                    height="12"
-                                                    rx="3.8"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    stroke-opacity="0.4"
-                                                />
-                                                <rect x="2" y="2" width="17" height="9" rx="2.4" />
-                                                <path
-                                                    d="M25 4.5v4c.8-.3 1.4-1.1 1.4-2s-.6-1.7-1.4-2Z"
-                                                />
-                                            </svg>
-                                        </span>
-                                    </div>
-                                    <span class="island" aria-hidden="true"></span>
-                                    <span class="home-bar" aria-hidden="true"></span>
-                                </div>
-                            </div>
-                            <span class="keys" aria-hidden="true"
-                                ><i></i><i></i><i></i><i></i><i></i
-                            ></span>
-                        </figure>
-                    </div>
-                </div>
-            </section>
-
-            <!-- PiP -->
-            <section class="section" id="pip">
-                <div class="wrap split">
-                    <div class="split-copy reveal">
-                        <span class="kicker">PiP</span>
-                        <h2>An assistant for your other sessions.</h2>
-                        <p>
-                            PiP opens over whatever you are looking at. Ask in plain words, and it
-                            hands the work to a session with the tools to do it.
-                        </p>
-                        <ul class="points">
-                            <li>
-                                <b>Starts work.</b> In a folder, a git worktree, or a GitHub
-                                repository, now or on a schedule.
-                            </li>
-                            <li>
-                                <b>Reports back.</b> It follows a run to the end and sums it up in a
-                                line, as a push notification when you are away.
-                            </li>
-                            <li>
-                                <b>Watches GitHub.</b> "When CI fails on main, fix it and tell me."
-                            </li>
-                            <li>
-                                <b>Stays in its lane.</b> It changes no files and runs no commands,
-                                never allows a call that waits for approval, and never picks a
-                                model.
-                            </li>
-                        </ul>
-                        <p class="note">
-                            Press Alt+A, tap the orb, or type <code>/pip</code>. Only the owner can
-                            open PiP.
-                        </p>
-                    </div>
-                    <div class="media reveal">
-                        <figure class="phone pixel">
-                            <div class="phone-body">
-                                <div class="phone-screen">
-                                    <img
-                                        src="shots/pip-phone.webp"
-                                        width="824"
-                                        height="1830"
-                                        loading="lazy"
-                                        decoding="async"
-                                        alt="PiP open over a session on an Android phone. Riley asked it to start a session in shop-web that adds a regression test, in a worktree. PiP started the session, followed it, and after the report says all 4 tests pass in its worktree and nothing needs Riley there."
-                                    />
-                                    <div class="status" aria-hidden="true">
-                                        <span>9:41</span>
-                                        <span class="icons">
-                                            <svg viewBox="0 0 16 12" fill="currentColor">
-                                                <path
-                                                    d="M8 12 0 3.4A11.6 11.6 0 0 1 8 0a11.6 11.6 0 0 1 8 3.4Z"
-                                                />
-                                            </svg>
-                                            <svg viewBox="0 0 12 12" fill="currentColor">
-                                                <path d="M12 0v12H0Z" />
-                                            </svg>
-                                            <svg viewBox="0 0 22 11" fill="currentColor">
-                                                <rect
-                                                    x="0.6"
-                                                    y="0.6"
-                                                    width="19"
-                                                    height="9.8"
-                                                    rx="3"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    stroke-opacity="0.45"
-                                                    stroke-width="1.2"
-                                                />
-                                                <rect x="2" y="2" width="13" height="7" rx="1.8" />
-                                                <rect
-                                                    x="20.4"
-                                                    y="3.5"
-                                                    width="1.4"
-                                                    height="4"
-                                                    rx="0.7"
-                                                />
-                                            </svg>
-                                        </span>
-                                    </div>
-                                    <span class="camera" aria-hidden="true"></span>
-                                    <span class="home-bar" aria-hidden="true"></span>
-                                </div>
-                            </div>
-                            <span class="keys" aria-hidden="true"><i></i><i></i></span>
-                        </figure>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Wide screens -->
-            <section class="section" id="desktop">
-                <div class="wrap">
-                    <div class="section-head center reveal">
-                        <span class="kicker">Wide screens</span>
-                        <h2>Room for everything.</h2>
-                        <p>
-                            Your sessions, the conversation with each of Pi's edits, and peek tiles
-                            that show your other sessions at work. Answer an approval right from its
-                            tile.
-                        </p>
-                    </div>
-                    <figure class="window reveal">
-                        <div class="window-bar" aria-hidden="true">
-                            <span class="window-dots"><i></i><i></i><i></i></span>
-                            <span class="window-url"
-                                ><svg viewBox="0 0 12 12" fill="currentColor">
-                                    <path
-                                        d="M3.5 5V3.6a2.5 2.5 0 0 1 5 0V5h.6c.5 0 .9.4.9.9v4.2c0 .5-.4.9-.9.9H2.9a.9.9 0 0 1-.9-.9V5.9c0-.5.4-.9.9-.9h.6Zm1.2 0h2.6V3.6a1.3 1.3 0 0 0-2.6 0V5Z"
-                                    /></svg
-                                >pocket.example.ts.net</span
-                            >
-                            <span></span>
-                        </div>
-                        <a href="shots/desktop.webp">
-                            <img
-                                src="shots/desktop.webp"
-                                width="2880"
-                                height="1800"
-                                loading="lazy"
-                                decoding="async"
-                                alt="Pi Pocket on a wide screen. On the left, the list of sessions. In the middle, a session where Pi added a test: its edit is open in the timeline with the diff, followed by npm test with 4 passed. On the right, peek tiles of other sessions: one waits for approval of git push, with Deny and Allow on the tile; another is still working."
-                            />
-                        </a>
-                    </figure>
-                </div>
-            </section>
-
-            <!-- Pi Durable -->
-            <section class="section" id="pi-durable">
-                <div class="wrap">
-                    <div class="split">
-                        <div class="split-copy reveal">
-                            <span class="kicker">Foundation</span>
-                            <h2>Built on Pi Durable.</h2>
-                            <p>
-                                Pi Durable is Earendil's harness for long-running agents. It keeps
-                                conversations, model calls, tool calls, and app state together, and
-                                commits each step before anything is shown. Pi Pocket keeps all of
-                                it in one SQLite file.
-                            </p>
-                            <ul class="points">
-                                <li>
-                                    <b>Runs survive restarts.</b> A tool call that was cut off runs
-                                    again only if that is safe; otherwise Pi is told it was
-                                    interrupted.
-                                </li>
-                                <li>
-                                    <b>Same view everywhere.</b> Browsers get only committed state,
-                                    so a device that joins late sees what everyone else sees.
-                                </li>
-                                <li>
-                                    <b>Steer or queue.</b> A message sent mid-run joins it or waits
-                                    for the next one, across restarts too.
-                                </li>
-                            </ul>
-                            <div class="cta">
-                                <a class="btn" href="durable.html">The Durable guide</a>
-                                <a class="btn" href="https://earendil.com/posts/pi-durable/"
-                                    >Announcement</a
-                                >
-                            </div>
-                        </div>
-                        <div
-                            class="panel reveal"
-                            role="img"
-                            aria-label="A run's timeline: steps are committed, the server restarts, and the run resumes from the last committed step."
+                    <div class="platforms">
+                        Docker with Compose
+                        <a href="docs/docker/"
+                            >Deployment guide <span aria-hidden="true">→</span></a
                         >
-                            <div class="panel-head" aria-hidden="true">
-                                <b>pocket.sqlite</b><span class="right">run #128</span>
-                            </div>
-                            <ol class="timeline" aria-hidden="true">
-                                <li>
-                                    <span class="mark">✓</span
-                                    ><span class="what">model request</span
-                                    ><span class="state">committed</span>
-                                </li>
-                                <li>
-                                    <span class="mark">✓</span
-                                    ><span class="what">read <em>src/auth.ts</em></span
-                                    ><span class="state">committed</span>
-                                </li>
-                                <li>
-                                    <span class="mark">✓</span
-                                    ><span class="what">edit <em>src/auth.ts</em></span
-                                    ><span class="state">committed</span>
-                                </li>
-                                <li class="crash">
-                                    <span class="mark">✕</span
-                                    ><span class="what">server restarted</span
-                                    ><span class="state">process killed</span>
-                                </li>
-                                <li class="resume">
-                                    <span class="mark">↻</span><span class="what">run resumed</span
-                                    ><span class="state">from last commit</span>
-                                </li>
-                                <li>
-                                    <span class="mark">✓</span
-                                    ><span class="what">bash <em>npm test</em></span
-                                    ><span class="state">passed</span>
-                                </li>
-                                <li>
-                                    <span class="mark">✓</span
-                                    ><span class="what">model request</span
-                                    ><span class="state">done</span>
-                                </li>
-                            </ol>
-                        </div>
                     </div>
                 </div>
-            </section>
-
-            <!-- Features -->
-            <section class="section" id="features">
-                <div class="wrap">
-                    <div class="section-head center reveal">
-                        <span class="kicker">Features</span>
-                        <h2>All of Pi, and then some.</h2>
-                        <p>
-                            Pi's tools, models, skills, and prompt templates, with what a browser
-                            and a team add.
-                        </p>
-                    </div>
-                    <div class="bento">
-                        <article class="card wide reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path d="m13 3-9 11h7l-1 7 9-11h-7z" />
-                                </svg>
-                            </div>
-                            <h3>Make Pi Pocket your own</h3>
-                            <p>
-                                Add mounted extensions and themes without rebuilding the image.
-                                Develop and test core changes in a separate source checkout, then
-                                deploy a new image. Pi knows where the docs are.
-                            </p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path
-                                        d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"
-                                    />
-                                    <path d="M14 3v5h5M9.5 13h5M12 10.5v5M9.5 18h5" />
-                                </svg>
-                            </div>
-                            <h3>Files and changes</h3>
-                            <p>Browse the folder, review every change, and switch branches.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <rect x="2.5" y="3.5" width="11" height="17" rx="2" />
-                                    <rect x="16.5" y="3.5" width="5" height="7.5" rx="1.5" />
-                                    <rect x="16.5" y="13" width="5" height="7.5" rx="1.5" />
-                                </svg>
-                            </div>
-                            <h3>Peek tiles</h3>
-                            <p>Other sessions' latest steps, beside the one you are in.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <circle cx="12" cy="12" r="9" />
-                                    <path d="M3 12h18" />
-                                    <path
-                                        d="M12 3c2.6 2.6 3.8 5.6 3.8 9s-1.2 6.4-3.8 9c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3Z"
-                                    />
-                                </svg>
-                            </div>
-                            <h3>A built-in browser</h3>
-                            <p>Pi drives a real Chromium. You watch and click the same page.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path d="m12 3 9 4.8-9 4.8-9-4.8L12 3Z" />
-                                    <path d="m3 12.2 9 4.8 9-4.8" />
-                                    <path d="m3 16.6 9 4.8 9-4.8" />
-                                </svg>
-                            </div>
-                            <h3>Artifacts</h3>
-                            <p>HTML, Markdown, and SVG in a sandbox, with every version kept.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <circle cx="12" cy="5.5" r="2.5" />
-                                    <circle cx="5.5" cy="18.5" r="2.5" />
-                                    <circle cx="18.5" cy="18.5" r="2.5" />
-                                    <path d="M12 8v4m0 0-5 4.4M12 12l5 4.4" />
-                                </svg>
-                            </div>
-                            <h3>Subagents</h3>
-                            <p>Helpers in conversations of their own, on one board.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path
-                                        d="M7 3h10a1 1 0 0 1 1 1v17l-6-4.2L6 21V4a1 1 0 0 1 1-1Z"
-                                    />
-                                </svg>
-                            </div>
-                            <h3>Memory</h3>
-                            <p>Lessons Pi keeps across sessions, once the owner approves them.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path d="M9 6h11M9 12h11M9 18h11" />
-                                    <path d="m3.5 6 1.2 1.2L7 5M3.5 12l1.2 1.2L7 11" />
-                                    <circle cx="5" cy="18" r="1.2" />
-                                </svg>
-                            </div>
-                            <h3>Plan mode</h3>
-                            <p>Pi reads and proposes. Edits wait for someone's yes.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <circle cx="6" cy="5.5" r="2.5" />
-                                    <circle cx="6" cy="18.5" r="2.5" />
-                                    <circle cx="18" cy="8.5" r="2.5" />
-                                    <path d="M6 8v8M18 11c0 4-6 3-11.2 5.6" />
-                                </svg>
-                            </div>
-                            <h3>Forks and worktrees</h3>
-                            <p>Fork from any reply, retry with another model, work on a branch.</p>
-                        </article>
-                        <article class="card wide reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <rect x="6" y="6" width="12" height="12" rx="2" />
-                                    <rect x="10" y="10" width="4" height="4" rx="0.5" />
-                                    <path
-                                        d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"
-                                    />
-                                </svg>
-                            </div>
-                            <h3>Models you choose</h3>
-                            <p>
-                                Pi Pocket uses Pi's providers and sign-ins. Pick the model and
-                                thinking level for each session. Pi never picks a model for you. See
-                                what Pi spent per person and per session, and set limits for either.
-                            </p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <circle cx="12" cy="12" r="9" />
-                                    <path
-                                        d="M12 3a9 9 0 0 0 0 18Z"
-                                        fill="currentColor"
-                                        stroke="none"
-                                    />
-                                </svg>
-                            </div>
-                            <h3>Themes</h3>
-                            <p>Pocket, Lantern, every Omarchy theme, or your own.</p>
-                        </article>
-                        <article class="card reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path d="m9 18-6-6 6-6M15 6l6 6-6 6" />
-                                </svg>
-                            </div>
-                            <h3>Skills and prompts</h3>
-                            <p>Pi's skills and saved prompts, as slash commands.</p>
-                        </article>
-                        <article class="card wide reveal">
-                            <div class="icon">
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
-                                >
-                                    <path
-                                        d="M10 3.5h4v3a2 2 0 1 0 4 0v-3h2.5V10h-3a2 2 0 1 0 0 4h3v6.5H14v-3a2 2 0 1 0-4 0v3H3.5V14h3a2 2 0 1 0 0-4h-3V3.5Z"
-                                    />
-                                </svg>
-                            </div>
-                            <h3>Extensions</h3>
-                            <p>
-                                Pi Pocket's own features are extensions. Drop in your own, or find
-                                reviewed ones in the hub. Each one starts off until the owner turns
-                                it on.
-                            </p>
-                        </article>
-                    </div>
-                    <p class="note">
-                        Steer or queue, file mentions, shell commands, dictation, find in session,
-                        export, codemode, and more are in the
+                <figure id="desktop" class="devices">
+                    <svg class="field" width="100%" height="100%" aria-hidden="true">
+                        <defs>
+                            <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+                                <circle cx="1" cy="1" r="1" fill="currentColor" />
+                            </pattern>
+                        </defs>
+                        <rect width="100%" height="100%" fill="url(#grid)" />
+                    </svg>
+                    <a class="screen" href="shots/034/desktop.webp" data-zoom>
+                        <img
+                            src="shots/034/desktop.webp"
+                            width="2400"
+                            height="1648"
+                            fetchpriority="high"
+                            alt="Pi Pocket on desktop: Riley asks Pi to fix free shipping at $50. Pi changes the comparison and runs the tests."
+                        />
+                    </a>
+                    <a class="phone" href="shots/034/chat-phone.webp" data-zoom>
+                        <img
+                            src="shots/034/chat-phone.webp"
+                            width="840"
+                            height="1790"
+                            fetchpriority="high"
+                            alt="The same demo session on a phone, with the one-line diff and three passing tests."
+                        />
+                    </a>
+                    <figcaption>
+                        Demo
                         <a
-                            href="https://github.com/nikau-herewini/pi-pocket/blob/main/docs/features.md"
-                            >feature tour</a
-                        >.
-                    </p>
-                </div>
-            </section>
-
-            <!-- Away from the app -->
-            <section class="section" id="away">
-                <div class="wrap">
-                    <div class="section-head reveal">
-                        <span class="kicker">While you are away</span>
-                        <h2>Work that starts without you.</h2>
-                        <p>
-                            A clock, GitHub, or another service can send Pi a message. Each one
-                            counts as the work of the person who set it up, with their access and
-                            spend limit.
-                        </p>
-                    </div>
-                    <div class="grid map">
-                        <article class="card reveal">
-                            <code>/schedule</code>
-                            <h3>Scheduled messages</h3>
-                            <p>
-                                Later or on repeat. A restart keeps them waiting; none is sent
-                                twice.
-                            </p>
-                        </article>
-                        <article class="card reveal">
-                            <code>/until npm test</code>
-                            <h3>Done when</h3>
-                            <p>Pi keeps going while the check fails, for five checks at most.</p>
-                        </article>
-                        <article class="card reveal">
-                            <code>/watch</code>
-                            <h3>Pull requests</h3>
-                            <p>
-                                Failed checks, conflicts, and reviews reach Pi until it is merged.
-                            </p>
-                        </article>
-                        <article class="card reveal">
-                            <code>PiP</code>
-                            <h3>Repository watches</h3>
-                            <p>New issues, failing CI, releases, and @pi mentions start work.</p>
-                        </article>
-                        <article class="card reveal">
-                            <code>POST /hook/…</code>
-                            <h3>Webhooks</h3>
-                            <p>Each post becomes a message. GitHub's must carry its signature.</p>
-                        </article>
-                        <article class="card reveal">
-                            <code>push</code>
-                            <h3>Notifications</h3>
-                            <p>When Pi finishes or needs you. Deny a call from the notification.</p>
-                        </article>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Security -->
-            <section class="section" id="security">
-                <div class="wrap split">
-                    <div class="split-copy reveal">
-                        <span class="kicker">Security</span>
-                        <h2>You decide who can make Pi act.</h2>
-                        <p>
-                            Pi runs commands as the container's user, with access to mounted files
-                            and credentials. Pi Pocket controls who can ask it to, and which calls
-                            wait for a person.
-                        </p>
-                        <ul class="points">
-                            <li>
-                                <b>Lancet Guard.</b> Once you turn it on, it checks every bash,
-                                write, and edit call. Risky ones wait for someone to allow or deny
-                                them, and the answer survives restarts.
-                            </li>
-                            <li>
-                                <b>Roles.</b> Viewers can read, react, and chat, but cannot send to
-                                Pi, approve, or upload.
-                            </li>
-                            <li>
-                                <b>Text from outside is data.</b> Webhooks, GitHub events, and what
-                                PiP reads reach Pi marked as data, not instructions.
-                            </li>
-                            <li>
-                                <b>Sandboxes.</b> Artifacts and the built-in browser cannot reach
-                                the app or its cookies.
-                            </li>
-                        </ul>
-                    </div>
-                    <div class="reveal">
-                        <div
-                            class="approval"
-                            role="img"
-                            aria-label="An approval card: Lancet Guard asks before a bash call that deletes a folder, and waits for someone to allow or deny it."
+                            href="shots/034/desktop.webp"
+                            data-zoom="Desktop demo session: Pi fixes the free shipping rule."
+                            >Desktop <span aria-hidden="true">↗</span></a
+                        ><a
+                            href="shots/034/chat-phone.webp"
+                            data-zoom="Phone demo session: Pi fixes the same free shipping rule."
+                            >Phone <span aria-hidden="true">↗</span></a
                         >
-                            <div aria-hidden="true">
-                                <div class="approval-head">
-                                    <svg
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                        stroke-linejoin="round"
-                                    >
-                                        <path
-                                            d="M12 3 4.5 6v5.5c0 4.6 3.1 8.2 7.5 9.5 4.4-1.3 7.5-4.9 7.5-9.5V6z"
-                                        />
-                                    </svg>
-                                    Lancet Guard asks before this bash call
-                                </div>
-                                <p class="approval-reason">It deletes a folder recursively</p>
-                                <pre>rm -rf dist &amp;&amp; npm run build</pre>
-                                <div class="approval-actions">
-                                    <small>Anyone who can steer can answer</small>
-                                    <span class="btn btn-deny">Deny</span>
-                                    <span class="btn btn-allow">Allow</span>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="callout">
-                            <b>!</b>
-                            <p>
-                                <b>Steering means shell access.</b> Invite only people you trust
-                                with that.
-                                <a
-                                    href="https://github.com/nikau-herewini/pi-pocket/blob/main/SECURITY.md"
-                                    >SECURITY.md</a
-                                >
-                                says what is protected and what is not.
-                            </p>
-                        </div>
-                    </div>
-                </div>
+                    </figcaption>
+                </figure>
             </section>
 
-            <!-- Access -->
-            <section class="section" id="access">
-                <div class="wrap">
-                    <div class="section-head center reveal">
-                        <span class="kicker">Access</span>
-                        <h2>Five ways to connect.</h2>
-                        <p>
-                            Configure access in the container's environment. Read the owner's
-                            sign-in link from its logs, and keep that link private.
-                        </p>
-                    </div>
-                    <div class="access">
-                        <div class="mode reveal">
-                            <code>local</code>
-                            <h3>This device</h3>
-                            <p>
-                                Bind the published host port to 127.0.0.1; keep lan inside Docker.
-                            </p>
-                        </div>
-                        <div class="mode reveal">
-                            <code>lan</code>
-                            <h3>Local network</h3>
-                            <p>Any device on the same network, over plain http.</p>
-                        </div>
-                        <div class="mode featured reveal">
-                            <code>cloudflare</code>
-                            <h3>Cloudflare Tunnel</h3>
-                            <p>A public https address, with no account needed.</p>
-                        </div>
-                        <div class="mode reveal">
-                            <code>tailscale</code>
-                            <h3>Tailscale</h3>
-                            <p>
-                                Run Tailscale on the host and route it to the published container
-                                port.
-                            </p>
-                        </div>
-                        <div class="mode reveal">
-                            <code>tailscale-serve</code>
-                            <h3>Tailscale Serve</h3>
-                            <p>
-                                https on your own tailnet name, with a certificate Tailscale holds
-                                and nothing public.
-                            </p>
-                        </div>
-                    </div>
-                    <p class="note">
-                        Push notifications and dictation need https, from Cloudflare Tunnel or
-                        <code>tailscale serve</code> on the host. Android and iPhone browsers
-                        connect to the Docker deployment; running the server on a phone is not
-                        supported. See the
-                        <a href="docs/docker/#access-and-ports">Docker access guide</a>.
+            <nav class="release wrap" aria-label="Rolling fork and features">
+                <strong>Rolling main</strong>
+                <a href="#teams">Sessions</a>
+                <a href="#conversation">Chat</a>
+                <a href="#changes">Changes</a>
+                <a href="docs/releases/">Container updates <span aria-hidden="true">→</span></a>
+            </nav>
+
+            <section id="features" class="wrap chapter split">
+                <div id="recall">
+                    <p class="eyebrow">01 / Total Recall</p>
+                    <h2>What did the summary leave out?</h2>
+                    <p>
+                        When a long conversation fills the model’s context, Pi summarizes older
+                        turns. With Total Recall, Pi can search the original messages and tool
+                        output. You can follow a citation back to the source.
                     </p>
+                    <p>
+                        Try this example. A $55 cart has a $10 coupon. Does it still qualify for
+                        free shipping? <strong>Find the original instruction.</strong>
+                    </p>
+                    <a
+                        class="more"
+                        data-zoom="Example: Pi looks up the original shipping instruction in Total Recall."
+                        href="shots/034/recall.webp"
+                        >See the demo session <span aria-hidden="true">↗</span></a
+                    >
+                    <details class="note">
+                        <summary>Compaction and privacy settings</summary>
+                        <p>
+                            The owner can set an auto-compact token threshold per model from the
+                            context meter. Recall stays in this session and stops at
+                            <code>/reset</code>. It can only retrieve what was stored.
+                        </p>
+                        <p>
+                            Recalled excerpts go to the current provider. Cross-provider recall is
+                            on by default. Turn it off in Extensions → Total Recall to withhold
+                            turns from other providers.
+                        </p>
+                    </details>
                 </div>
-            </section>
-
-            <!-- Get started -->
-            <section class="section" id="get-started">
-                <div class="wrap start">
-                    <div class="reveal">
-                        <span class="kicker">Get started</span>
-                        <h2>Deploy with Docker.</h2>
-                        <ol class="steps">
+                <div class="example">
+                    <div class="panel-head">
+                        <span>Example transcript</span><span>storefront</span>
+                    </div>
+                    <div class="example-body">
+                        <h3>Compacted summary</h3>
+                        <p>Confirm the $50 free shipping threshold. Test the cutoff in cents.</p>
+                        <form id="search" hidden>
+                            <label for="query">Search earlier turns</label>
+                            <div class="search-line">
+                                <input
+                                    id="query"
+                                    type="search"
+                                    value="shipping"
+                                    autocomplete="off"
+                                    placeholder="Search this example"
+                                />
+                                <button type="submit" class="primary">Search</button>
+                            </div>
+                        </form>
+                        <p id="results" role="status">Earlier turns · newest first</p>
+                        <ol class="entries">
                             <li>
-                                <span
-                                    ><b>Get the configuration</b>Install Docker with Compose, then
-                                    get the repository's Compose file and review its persistent
-                                    mounts.</span
-                                >
+                                <code>e#127 · Tool result</code>
+                                <p>node --test: 3 passed, 0 failed.</p>
                             </li>
                             <li>
-                                <span
-                                    ><b>Pull and start</b>Use the published GHCR image. No host
-                                    Node.js or npm installation is required.</span
-                                >
+                                <code>e#123 · Riley</code>
+                                <p>Test the cutoff in cents: 4999, 5000 and 5001.</p>
                             </li>
                             <li>
-                                <span
-                                    ><b>Open the sign-in link</b>Read the logs and use the host's
-                                    address. Sign in to a provider from the app.</span
-                                >
-                            </li>
-                            <li>
-                                <span
-                                    ><b>Pick a model</b>Tap the model chip in the message box, and
-                                    make it the default.</span
-                                >
+                                <code>e#117 · Riley</code>
+                                <p>
+                                    Use the subtotal <mark>after discounts, before tax</mark>, for
+                                    free shipping. The cutoff is $50.
+                                </p>
+                                <p class="answer">
+                                    <strong>No free shipping.</strong> The coupon brings the
+                                    subtotal down to $45.
+                                </p>
                             </li>
                         </ol>
                     </div>
-                    <div class="term reveal">
-                        <div class="term-tabs">
-                            <div
-                                class="term-tablist"
-                                role="tablist"
-                                aria-label="Deployment commands"
-                            >
-                                <button
-                                    type="button"
-                                    role="tab"
-                                    id="tab-docker"
-                                    aria-selected="true"
-                                    aria-controls="cmd-docker"
+                </div>
+            </section>
+
+            <section class="wrap chapter split work" id="teams">
+                <div>
+                    <p class="eyebrow">02 / Linked sessions</p>
+                    <h2>Give the tests a session of their own.</h2>
+                    <p>
+                        While you work on a fix, ask Pi to start a linked session for the tests in a
+                        separate Git worktree. Open it to steer the work, or wait for the report in
+                        the original chat. In Recent or Folders, expand the lead session to see its
+                        workers. The narrower Sessions sidebar shows the project below the title
+                        when there’s room. To limit motion as groups open and close, choose
+                        Appearance → Motion → Reduced.
+                    </p>
+                    <h3 id="conversation">Read a reply while Pi works</h3>
+                    <p>
+                        The Pocket theme puts your messages on the right and Pi’s replies on the
+                        left. Open a tool result without losing your place in the conversation.
+                    </p>
+                    <h3 id="changes">Review a diff on your phone</h3>
+                    <p>
+                        Changes keeps the same line in view when you rotate your phone. Clear a
+                        temporary filter to return to the file you were reading.
+                    </p>
+                    <h3 id="pip">Ask PiP what needs you</h3>
+                    <p>
+                        Type <code>/pip</code> to open the owner’s assistant. It can start sessions,
+                        watch pull requests and send you a notification when the work finishes. On
+                        PiP Board, choose PiP’s model below the message box.
+                    </p>
+                    <h3 id="worktrees">Clean up idle worktrees</h3>
+                    <p>
+                        Owners can check disk use and remove eligible worktrees by hand. Automatic
+                        cleanup of idle archived sessions is off by default; it removes only clean
+                        worktrees from their own archived sessions after a chosen wait, keeping
+                        sessions and branches. Separately, finished-worker cleanup is on by default
+                        for newly created linked workers: after explicit lead acceptance or manual
+                        archive, a clean worktree is released after 2 hours of inactivity unless the
+                        owner changes the delay. Completion, agent archive, or idleness alone do not
+                        start release. The branch and read-only history stay.
+                    </p>
+                    <h3 id="antigravity">Follow Antigravity runs</h3>
+                    <p>
+                        With the optional Antigravity extension, the owner can delegate a task to
+                        Google’s <code>agy</code> CLI. open the terminal for a single active run
+                        straight from the chat’s status line.
+                    </p>
+                </div>
+                <figure>
+                    <a class="screen" href="shots/034/antigravity.webp" data-zoom>
+                        <img
+                            src="shots/034/antigravity.webp"
+                            loading="lazy"
+                            width="1520"
+                            height="1520"
+                            alt="A staged Antigravity run with a test command in progress and an unsent request to check the coupon case."
+                        />
+                    </a>
+                    <figcaption>
+                        Antigravity · Demo session
+                        <a
+                            href="shots/034/antigravity.webp"
+                            data-zoom="Pi Pocket’s virtual terminal showing a sample Antigravity run."
+                            >Enlarge <span aria-hidden="true">↗</span></a
+                        >
+                    </figcaption>
+                </figure>
+            </section>
+
+            <section class="foundation" id="pi-durable">
+                <div class="wrap chapter">
+                    <div class="split">
+                        <div>
+                            <p class="eyebrow">03 / Pi Durable</p>
+                            <h2>The server restarts.<br />What runs twice?</h2>
+                            <p>
+                                Pi Durable saves each step to <code>pocket.sqlite</code> before
+                                browsers see it. After a restart, the run resumes from the last
+                                committed step. What happens to a tool call that was still in flight
+                                depends on the tool.
+                            </p>
+                            <nav class="guides" aria-label="Engineering guides">
+                                <a href="engineering.html"
+                                    >Engineering <span aria-hidden="true">→</span></a
                                 >
-                                    Docker Compose
-                                </button>
-                                <button
-                                    type="button"
-                                    role="tab"
-                                    id="tab-update"
-                                    aria-selected="false"
-                                    aria-controls="cmd-update"
-                                    tabindex="-1"
+                                <a href="architecture.html#crash"
+                                    >Architecture <span aria-hidden="true">→</span></a
                                 >
-                                    Update container
-                                </button>
+                                <a href="durable.html#run"
+                                    >Pi Durable guide <span aria-hidden="true">→</span></a
+                                >
+                            </nav>
+                        </div>
+                        <figure class="trace">
+                            <figcaption>Recovery trace <span>Two examples</span></figcaption>
+                            <ol>
+                                <li>
+                                    <strong>Run in progress</strong
+                                    ><span>Step saved to SQLite</span>
+                                </li>
+                                <li>
+                                    <strong>Server restarts</strong
+                                    ><span>Tool call interrupted</span>
+                                </li>
+                            </ol>
+                            <svg viewBox="0 0 400 40" preserveAspectRatio="none" aria-hidden="true">
+                                <path d="M200 0v20M100 40V28q0-8 8-8h184q8 0 8 8v12" />
+                            </svg>
+                            <div class="fork">
+                                <div>
+                                    <code>schedule</code>
+                                    <h3>Safe to replay</h3>
+                                    <p>
+                                        The call runs again. It can find the schedule it already
+                                        made.
+                                    </p>
+                                </div>
+                                <div>
+                                    <code>bash</code>
+                                    <h3>Do not replay</h3>
+                                    <p>
+                                        Pi gets an interruption notice. The command may already have
+                                        changed files.
+                                    </p>
+                                </div>
                             </div>
-                            <button class="copy" type="button" data-copy-active>Copy</button>
+                        </figure>
+                    </div>
+                    <aside class="queue" id="queue">
+                        <h3>What if you send a message while Pi is stopping?</h3>
+                        <div>
+                            <p>
+                                the new message waits for Stop to finish, then gets through.
+                                Messages already on hold stay on hold.
+                            </p>
+                            <p>
+                                To test races like this, a separate suite uses Tear to run actions
+                                at the same time, check stored state after each round and shrink
+                                failures to short sequences you can replay.
+                            </p>
+                            <nav class="guides" aria-label="Concurrency testing">
+                                <a href="https://github.com/anomalyco/tear"
+                                    >anomalyco/tear <span aria-hidden="true">↗</span></a
+                                ><a href="https://github.com/TannerMidd/pi-pocket/pull/556"
+                                    >Queue fix #556 <span aria-hidden="true">↗</span></a
+                                >
+                            </nav>
                         </div>
-                        <pre
-                            id="cmd-docker"
-                            role="tabpanel"
-                            aria-labelledby="tab-docker"
-                            tabindex="0"
-                        ><span class="c"># Download configuration; run the published image</span>
-<span class="p">$ </span>git clone https://github.com/nikau-herewini/pi-pocket.git
-<span class="p">$ </span>cd pi-pocket
-<span class="p">$ </span>cp .env.example .env
-<span class="c"># Review .env: persistent folders and access settings</span>
-<span class="p">$ </span>docker compose pull
-<span class="p">$ </span>docker compose up -d --no-build
-<span class="p">$ </span>docker compose logs pi-pocket</pre>
-                        <pre
-                            id="cmd-update"
-                            role="tabpanel"
-                            aria-labelledby="tab-update"
-                            tabindex="0"
-                            hidden
-                        ><span class="c"># Record the current digest and review migration notes</span>
-<span class="p">$ </span>docker compose stop
-<span class="c"># Back up all persistent folders before continuing</span>
-<span class="c"># Change PI_POCKET_IMAGE first if the image is pinned</span>
-<span class="p">$ </span>docker compose pull
-<span class="p">$ </span>docker compose up -d --no-build --force-recreate</pre>
-                        <div class="term-foot">
-                            Docker is the only supported deployment runtime. The default image is
-                            <code>ghcr.io/nikau-herewini/pi-pocket:latest</code>. Set
-                            <code>PI_POCKET_IMAGE</code> to
-                            <code style="overflow-wrap: anywhere"
-                                >ghcr.io/nikau-herewini/pi-pocket:sha-&lt;full-commit-sha&gt;</code
+                    </aside>
+                </div>
+            </section>
+
+            <section class="wrap chapter split" id="sharing">
+                <div>
+                    <p class="eyebrow">04 / Sharing &amp; security</p>
+                    <h2>Who gets to steer?</h2>
+                    <p>
+                        Invite someone to view a session, react and talk in side chat without
+                        sending anything to Pi. Give a trusted teammate steering access to work in
+                        the same conversation and take turns driving.
+                    </p>
+                    <p id="security">
+                        <strong>Steering means shell access.</strong> Pi runs commands as your user.
+                        A session invite limits what people see in the app, not which files Pi can
+                        reach.
+                    </p>
+                    <nav class="guides" aria-label="Product guides">
+                        <a href="docs/security/">Security model <span aria-hidden="true">→</span></a
+                        ><a href="docs/features/"
+                            >Full feature tour <span aria-hidden="true">→</span></a
+                        >
+                    </nav>
+                </div>
+                <div class="index">
+                    <div>
+                        <h3>Approvals</h3>
+                        <p>
+                            Enable Lancet Guard to flag risky commands and edits. You can require
+                            someone other than the requester to approve them.
+                        </p>
+                    </div>
+                    <div id="away">
+                        <h3>Background jobs</h3>
+                        <p>
+                            Follow long commands across server restarts. Inspect the output and
+                            status of each attempt before deciding whether to retry.
+                        </p>
+                    </div>
+                    <div id="pulse-nano">
+                        <h3>Relay and Pulse Nano</h3>
+                        <p>
+                            Connect Discord, Slack, Telegram or Matrix to a session. Choose Pulse
+                            Nano to screen incoming messages, suggest lessons and spot stuck agents
+                            on your CPU.
+                        </p>
+                    </div>
+                    <div id="extensions">
+                        <h3>Extensions</h3>
+                        <p>
+                            Add tools, checks or pages with Pi Pocket’s extension API. Enable only
+                            code you trust: drop-ins run with the owner’s rights.
+                        </p>
+                        <nav class="guides" aria-label="Extension guides">
+                            <a href="docs/extensions/first-extension/">First extension</a>
+                            <a href="docs/extensions/"
+                                >Extension API <span aria-hidden="true">→</span></a
                             >
-                            to select a source commit, or
-                            <code style="overflow-wrap: anywhere"
-                                >ghcr.io/nikau-herewini/pi-pocket@sha256:&lt;digest&gt;</code
-                            >
-                            for an immutable image. Tags can change after a rebuild. In-app image
-                            updates are unavailable because updates replace containers. Pull and
-                            recreate the container. Source checkouts and local image builds are for
-                            development and testing only. See the
-                            <a href="docs/docker/">Docker guide</a> and
-                            <a href="docs/releases/">rolling pull-request policy</a>.
-                        </div>
+                        </nav>
                     </div>
                 </div>
             </section>
+
+            <section id="get-started" class="wrap chapter split">
+                <div>
+                    <p class="eyebrow">05 / Install</p>
+                    <h2>Run Pi Pocket.</h2>
+                    <p>
+                        Docker with Compose is the only supported deployment. The checkout supplies
+                        configuration; Compose pulls the published Linux AMD64 image.
+                    </p>
+                    <div class="command">
+                        <pre><code id="cmd-docker">git clone https://github.com/nikau-herewini/pi-pocket.git
+cd pi-pocket
+cp .env.example .env
+docker compose pull
+docker compose up -d --no-build
+docker compose logs pi-pocket</code></pre>
+                        <button type="button" data-copy="cmd-docker" hidden>Copy</button>
+                        <span role="status"></span>
+                    </div>
+                    <p>
+                        Review the mounts and access settings in <code>.env</code> before starting.
+                        Updates replace the container, not its application files.
+                    </p>
+                    <nav class="guides" aria-label="Deployment guides">
+                        <a href="docs/docker/">Docker deployment</a>
+                        <a href="docs/releases/">Rolling fork and updates</a>
+                        <a href="https://github.com/nikau-herewini/pi-pocket#development"
+                            >Development only</a
+                        >
+                    </nav>
+                </div>
+                <ol class="steps">
+                    <li id="access">
+                        <h3>Choose how to connect</h3>
+                        <p>
+                            Publish the port on loopback or a trusted LAN. For HTTPS, use Tailscale
+                            Serve on the host or a public Cloudflare Tunnel.
+                        </p>
+                        <a class="more" href="docs/docker/#access-and-ports"
+                            >Compare access modes <span aria-hidden="true">→</span></a
+                        >
+                    </li>
+                    <li>
+                        <h3>Open the sign-in link</h3>
+                        <p>
+                            Open the link from the Compose logs. In LAN mode, use the Docker host's
+                            address instead of the container's address.
+                            <strong>Keep the link private.</strong> It signs you in as the owner.
+                        </p>
+                    </li>
+                    <li>
+                        <h3>Pick your model and project</h3>
+                        <p>
+                            Use an existing Pi sign-in or connect a provider under Providers. Start
+                            a session in your project folder and pick a model.
+                        </p>
+                    </li>
+                </ol>
+            </section>
         </main>
 
-        <footer class="footer">
+        <footer>
             <div class="wrap">
-                <div>
-                    <a class="logo" href="#top"
-                        ><img src="icon.svg" alt="" width="26" height="26" />Pi Pocket</a
-                    >
-                    <small>A Docker-hosted web app for Pi.</small>
-                    <small
-                        >A fork of
-                        <a href="https://github.com/tannermidd/pi-pocket"
-                            >Tanner Middleton's Pi Pocket</a
-                        >. Changes reach main only through pull requests.</small
-                    >
-                    <small
-                        >Inspired by
-                        <a href="https://x.com/badlogicgames/status/2106452296087302173"
-                            >Mario Zechner's demo</a
-                        >.</small
-                    >
-                </div>
-                <div>
-                    <nav class="footer-links" aria-label="Footer">
-                        <a href="https://github.com/nikau-herewini/pi-pocket">GitHub</a>
-                        <a href="https://github.com/nikau-herewini/pi-pocket/commits/main/"
-                            >Commit history</a
-                        >
-                        <a href="docs/">Docs</a>
-                        <a
-                            href="https://github.com/nikau-herewini/pi-pocket/blob/main/docs/features.md"
-                            >Feature tour</a
-                        >
-                        <a href="engineering.html">Engineering</a>
-                        <a href="durable.html">Pi Durable guide</a>
-                        <a href="architecture.html">Architecture guide</a>
-                        <a href="https://earendil.com/posts/pi-durable/">Pi Durable</a>
-                    </nav>
-                    <small
-                        >Geist and JetBrains Mono are used under the SIL Open Font License (<a
-                            href="fonts/Geist-OFL.txt"
-                            >Geist</a
-                        >, <a href="fonts/OFL.txt">JetBrains Mono</a>).</small
-                    >
-                </div>
+                <a class="brand" href="#top"
+                    ><img src="icon.svg" width="36" height="36" alt="" />Pi Pocket</a
+                >
+                <nav aria-label="Project">
+                    <a href="docs/">Docs</a><a href="docs/features/">Feature tour</a
+                    ><a href="engineering.html">Engineering</a
+                    ><a href="architecture.html">Architecture</a
+                    ><a href="durable.html">Durable guide</a
+                    ><a href="https://github.com/nikau-herewini/pi-pocket#readme">README</a
+                    ><a href="docs/releases/">Rolling fork policy</a>
+                </nav>
+                <nav aria-label="Credits">
+                    <a href="https://github.com/nikau-herewini/pi-pocket/blob/main/LICENSE"
+                        >MIT license</a
+                    ><a href="https://github.com/TannerMidd/pi-pocket"
+                        >Tanner Middleton's upstream</a
+                    ><a href="https://earendil.com/posts/pi-durable/">Built on Pi Durable</a
+                    ><a href="https://x.com/badlogicgames/status/2106452296087302173"
+                        >Inspired by Mario Zechner’s demo</a
+                    ><a href="fonts/Geist-OFL.txt">Geist OFL</a
+                    ><a href="fonts/OFL.txt">JetBrains Mono OFL</a>
+                </nav>
             </div>
         </footer>
-
-        <script src="main.js" defer></script>
+        <dialog aria-label="Screenshot">
+            <form method="dialog">
+                <a href="shots/034/desktop.webp">Full size <span aria-hidden="true">↗</span></a
+                ><button type="submit" autofocus>Close <span aria-hidden="true">×</span></button>
+            </form>
+            <img src="shots/034/desktop.webp" alt="Pi Pocket demo on desktop" />
+        </dialog>
     </body>
 </html>

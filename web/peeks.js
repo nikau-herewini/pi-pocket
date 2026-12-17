@@ -12,19 +12,24 @@ import { AgentTile } from "./agent-tile.js";
 import { folderColor } from "./avatar.js";
 import { describeCall } from "./calls.js";
 import { onPageVisibility, pageVisible } from "./host.js";
+import { messageGist } from "./running-board.js";
 import { finishedUnseen, markSeen, seenSince } from "./seen.js";
 import {
     actions,
     api,
     attempt,
     canSteer,
+    closeSheet,
+    filesShown,
     navigate,
     notify,
     openId,
+    peopleDocked,
     store,
     workspaceOrder,
 } from "./store.js";
-import { prefs, setPrefs } from "./theme.js";
+import { motionLevel, prefs, setPrefs } from "./theme.js";
+import { openApproval } from "./transcript-approvals.js";
 import { html, Icon, railState, shortPath, usePresence } from "./ui.js";
 
 /** Wide enough for the column beside the conversation: where People and the Browser panel dock too. */
@@ -41,6 +46,8 @@ const AGENT_ROWS_COMPACT = 1;
 const ALLOW_LENGTH = 80;
 /** Waits before sending the list again after a send failed, growing with each failure. */
 const RETRY_MS = [1000, 3000, 10_000];
+
+const PEEK_TEXT = 200;
 
 PEEK_WIDE.addEventListener("change", () => store.set({}));
 
@@ -145,13 +152,44 @@ export function peeksWanted(state = store.state) {
     );
 }
 
+/** Whether the wide peek column renders beside the conversation now (not replaced by another panel or board). */
+function peekColumnShown(state = store.state) {
+    const inConversation = state.conversationId !== null;
+    const placed = Boolean(state.board) || state.page !== null || Boolean(state.family);
+    const browsing =
+        inConversation &&
+        !placed &&
+        state.browserOpen &&
+        state.server?.extensions?.includes("pocket-browser") === true &&
+        !state.missing;
+    const filing = !placed && filesShown(state);
+    const paneling =
+        !placed &&
+        !browsing &&
+        !filing &&
+        state.extPanel !== null &&
+        inConversation &&
+        !state.missing;
+    const people = !placed && !browsing && !filing && !paneling && peopleDocked(state);
+
+    return (
+        !placed &&
+        peeksWanted(state) &&
+        PEEK_WIDE.matches &&
+        !browsing &&
+        !filing &&
+        !paneling &&
+        !people
+    );
+}
+
 /** Turn peek tiles on or off. Turned on where nothing would show yet, a notice says what will. */
 export function togglePeeks() {
     const on = !peeksOn();
 
     setPrefs({ peeks: on });
 
-    if (on && !PEEK_WIDE.matches && peekTiles().length === 0) {
+    if (on && !peekColumnShown() && peekTiles().length === 0) {
         notify(
             "info",
             "Peek tiles on: sessions show here while they work, wait for you, or finish.",
@@ -168,15 +206,19 @@ export function PeeksRailButton() {
     const on = peeksOn();
 
     return html`<button
-        class=${`rail-button rail-peeks ${on ? "open" : ""}`}
+        class=${`list-item menu-row tool-row rail-button rail-peeks ${on ? "open" : ""}`}
         data-part="rail-button"
         data-state=${railState(on)}
         title=${on ? "Hide peek tiles (Alt+P)" : "Peek at other sessions (Alt+P)"}
         aria-label="Peek tiles"
         aria-pressed=${on}
-        onClick=${togglePeeks}
+        onClick=${() => {
+            closeSheet();
+            togglePeeks();
+        }}
     >
         <${Icon} name="tiles" size=${19} />
+        <span class="tool-label">Peek tiles</span>
     </button>`;
 }
 
@@ -356,8 +398,7 @@ export function useOnScreen(list) {
     });
 }
 
-/** Tiles waiting for approval that are scrolled out of the column, above and below. */
-function useAwayWaiting(list, key) {
+function useAwayWaiting(list, key, across = false) {
     const [away, setAway] = useState({ up: [], down: [] });
 
     const measure = () => {
@@ -370,12 +411,16 @@ function useAwayWaiting(list, key) {
         const up = [];
         const down = [];
 
+        const [start, size, scrolled, seen] = across
+            ? ["offsetLeft", "offsetWidth", "scrollLeft", "clientWidth"]
+            : ["offsetTop", "offsetHeight", "scrollTop", "clientHeight"];
+
         for (const tile of box.querySelectorAll(".peek.waiting")) {
             const id = Number(tile.dataset.peek);
 
-            if (tile.offsetTop + tile.offsetHeight <= box.scrollTop + 4) {
+            if (tile[start] + tile[size] <= box[scrolled] + 4) {
                 up.push(id);
-            } else if (tile.offsetTop >= box.scrollTop + box.clientHeight - 4) {
+            } else if (tile[start] >= box[scrolled] + box[seen] - 4) {
                 down.push(id);
             }
         }
@@ -426,11 +471,18 @@ function Status({ status }) {
 /** A line of a tile: a mark column (who or what), then the words, two lines at most. */
 function PeekLine({ line }) {
     switch (line.kind) {
-        case "user":
+        case "user": {
+            const { source, text } = messageGist(line.text);
+            const from = source ?? line.from;
+            const flat = text.replace(/\s+/g, " ");
+            const words = flat.length > PEEK_TEXT ? `${flat.slice(0, PEEK_TEXT - 1)}…` : flat;
+
             return html`<div class="peek-line user">
                 <span class="peek-mark">›</span>
-                <span class="peek-text">${line.from && html`<b>${line.from}</b> `}${line.text}</span>
+                <span class="peek-text">${from && html`<b>${from}</b> `}${words}</span>
             </div>`;
+        }
+
         case "text":
             return html`<div class="peek-line text">
                 <span class="peek-mark pi">π</span>
@@ -439,6 +491,13 @@ function PeekLine({ line }) {
 
         case "tool": {
             const call = describeCall({ name: line.name, args: line.args });
+
+            if (line.name === "ask" && !call.subject && line.status === "running") {
+                return html`<div class="peek-line cmd">
+                    <span class="peek-mark">?</span>
+                    <span class="peek-text">Asks you a question</span>
+                </div>`;
+            }
 
             return html`<div class="peek-line cmd">
                 <span class="peek-mark">
@@ -531,7 +590,7 @@ function PeekApproval({ approval, me, rule, whole }) {
             <button
                 class="button small primary"
                 title="Answer it where it waits"
-                onClick=${() => navigate(approval.conversationId)}
+                onClick=${(event) => openApproval(approval, event)}
             >
                 Open
             </button>
@@ -659,6 +718,8 @@ const SHAPES = {
     waiting: "waiting",
     limited: "limited",
     working: "working",
+    failed: "failed",
+    "failed-seen": "failed seen",
     done: "fresh",
     idle: "seen",
 };
@@ -722,7 +783,7 @@ class PeekTile extends Component {
         return html`<div
             class=${`peek ${status}`}
             data-part="peek-tile"
-            data-state=${status}
+            data-state=${status === "failed-seen" ? "failed" : status}
             data-peek=${session.id}
         >
             <button class="peek-head" title=${`Open ${title}`} onClick=${open}>
@@ -771,7 +832,7 @@ class PeekTile extends Component {
                     />`
                 }
                 ${
-                    status === "done" &&
+                    (status === "done" || status === "failed") &&
                     html`<button
                         class="icon-button peek-seen"
                         title="Mark as seen"
@@ -804,9 +865,13 @@ function tileProps(tiles, compact) {
                   ? "limited"
                   : session.busy || (session.subagents?.working ?? 0) > 0
                     ? "working"
-                    : finishedUnseen(session, state)
-                      ? "done"
-                      : "idle";
+                    : session.failed
+                      ? finishedUnseen(session, state)
+                          ? "failed"
+                          : "failed-seen"
+                      : finishedUnseen(session, state)
+                        ? "done"
+                        : "idle";
         // Where only its subagents keep a session waiting or working, the column's label says so. A session waits
         // while one of its subagents does too: its peek says whose calls wait.
         const waitingAgents = session.subagents?.waiting ?? 0;
@@ -834,9 +899,13 @@ function tileProps(tiles, compact) {
                         : `${someAgents(workingAgents)} working`
                     : status === "done"
                       ? "done · new"
-                      : session.id === lastLeft
-                        ? "just left"
-                        : "pinned";
+                      : status === "failed"
+                        ? "failed · new"
+                        : status === "failed-seen"
+                          ? "failed"
+                          : session.id === lastLeft
+                            ? "just left"
+                            : "pinned";
 
         return {
             key: session.id,
@@ -871,24 +940,47 @@ export function PeekHost({ shown, tiles, replaced }) {
         : html`<${PeekColumn} tiles=${kept} leaving=${true} />`;
 }
 
+function awayJumps(list, away, across) {
+    const reveal = (id) =>
+        list.current?.querySelector(`[data-peek="${id}"]`)?.scrollIntoView({
+            block: "nearest",
+            inline: "nearest",
+            behavior: motionLevel() === "reduced" ? "instant" : "smooth",
+        });
+    const verb = canSteer() ? ["needs you", "need you"] : ["waiting", "waiting"];
+
+    const jump = (ids, side, pick) => {
+        if (ids.length === 0) {
+            return null;
+        }
+
+        const words = `${ids.length} ${verb[ids.length === 1 ? 0 : 1]}`;
+        const arrow = { up: "▲", down: "▼", start: "◀", end: "▶" }[side];
+
+        return across
+            ? html`<button
+                  class=${`peeks-jump ${side}`}
+                  title=${words}
+                  aria-label=${words}
+                  onClick=${() => reveal(pick(ids))}
+              >
+                  <span aria-hidden="true">${arrow}</span>
+                  <span aria-hidden="true">${ids.length}</span>
+              </button>`
+            : html`<button class=${`peeks-jump ${side}`} onClick=${() => reveal(pick(ids))}>
+                  ${arrow} ${words}
+              </button>`;
+    };
+
+    return html`${jump(away.up, across ? "start" : "up", (ids) => ids.at(-1))}
+    ${jump(away.down, across ? "end" : "down", (ids) => ids[0])}`;
+}
+
 /** Wide screens: the tiles as a column beside the conversation, scrolling, with the way to calls waiting out of view. */
 function PeekColumn({ tiles, leaving = false }) {
     const list = useRef(null);
     const props = tileProps(tiles, false);
     const away = useAwayWaiting(list, props.map((tile) => `${tile.key}:${tile.status}`).join());
-    const reveal = (id) =>
-        list.current
-            ?.querySelector(`[data-peek="${id}"]`)
-            ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    const verb = canSteer() ? ["needs you", "need you"] : ["waiting", "waiting"];
-    const jump = (ids, arrow, pick) =>
-        ids.length > 0 &&
-        html`<button
-            class=${`peeks-jump ${arrow === "▲" ? "up" : "down"}`}
-            onClick=${() => reveal(pick(ids))}
-        >
-            ${arrow} ${ids.length} ${verb[ids.length === 1 ? 0 : 1]}
-        </button>`;
 
     useOnScreen(list);
 
@@ -905,23 +997,31 @@ function PeekColumn({ tiles, leaving = false }) {
                 props.length === 0 &&
                 html`<div class="peeks-empty">
                     <${Icon} name="tiles" size=${28} />
-                    <p>Other sessions show here while they work, wait for you, or finish.</p>
-                    <p class="muted small">Pinned sessions stay here. Alt+P hides this.</p>
+                    <p>Active, waiting, or pinned sessions appear here.</p>
+                    <p class="muted small">Alt+P to hide</p>
                 </div>`
             }
         </div>
-        ${jump(away.up, "▲", (ids) => ids.at(-1))}
-        ${jump(away.down, "▼", (ids) => ids[0])}
+        ${awayJumps(list, away, false)}
     </aside>`;
 }
 
 /** Narrow screens, or with a panel beside the conversation: the tiles as a strip under the top bar, swiped sideways. */
 export function PeekStrip({ tiles }) {
     const list = useRef(null);
+    const props = tileProps(tiles, true);
+    const away = useAwayWaiting(
+        list,
+        props.map((tile) => `${tile.key}:${tile.status}`).join(),
+        true,
+    );
 
     useOnScreen(list);
 
-    return html`<div class="peek-strip" ref=${list} role="region" aria-label="Peeks">
-        ${tileProps(tiles, true).map((each) => html`<${PeekTile} ...${each} />`)}
+    return html`<div class="peek-strip" role="region" aria-label="Peeks">
+        <div class="peek-strip-list" ref=${list}>
+            ${props.map((each) => html`<${PeekTile} ...${each} />`)}
+        </div>
+        ${awayJumps(list, away, true)}
     </div>`;
 }

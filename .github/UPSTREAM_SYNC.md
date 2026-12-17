@@ -28,8 +28,9 @@ No workflow approves or merges the PR.
 1. Open the validation run linked in the PR body and check that it succeeded.
 2. Confirm the base and upstream SHAs in the PR still match the current branches.
    If either branch moved, manually rerun **Propose upstream integration**.
-3. Resolve any conflicts on a separate integration branch if needed. Do not put
-   resolution commits on the filtered `upstream` branch.
+3. Resolve any conflicts on a separate `integrate/` branch if needed. Open a PR
+   from that branch and wait for its source checks and Docker smoke test. Do not
+   put resolution commits on the filtered `upstream` branch.
 4. Use **Create a merge commit**, never squash or rebase. Preserve the snapshot
    ancestry so later syncs do not propose already-integrated commits again.
 

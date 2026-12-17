@@ -22,9 +22,11 @@ export const SIDEBAR = [
             ["docs/extensions/host.md", "Using the host"],
             ["docs/extensions/linked-sessions.md", "Starting and messaging sessions"],
             ["docs/extensions/sessions.md", "Starting an ordinary session"],
+            ["docs/extensions/compaction.md", "Compacting a session's context"],
             ["docs/extensions/inbox.md", "Delivering outside data"],
             ["docs/extensions/turn-notes.md", "Turn notes"],
             ["docs/extensions/relay.md", "Relay connectors"],
+            ["docs/extensions/surfaces.md", "Surfaces: components and A2UI"],
             ["docs/extensions/workspaces.md", "Execution environments for workspaces"],
             ["docs/extensions/app.md", "Adding to the app"],
             ["docs/extensions/routes.md", "Routes"],
@@ -43,7 +45,7 @@ export const SIDEBAR = [
         ],
     },
     {
-        label: "Reference",
+        label: "API reference",
         items: [
             ["docs/extensions/reference/types.md", "Types for your editor"],
             ["docs/extensions/reference/host.md", "host"],
