@@ -13,13 +13,13 @@ They are separate, so a theme's layout stays when the colors change, as they do 
 
 A theme can bring a pair of palettes, dark and light. Colors then shows three cards for it: the pair, which follows the system's light or dark setting (the one a theme brings when you choose it), and each half alone.
 
-Each person chooses for each browser, as for the rest of Appearance. Guests choose too. Only the owner adds, changes, and removes themes. The owner can also choose the theme and colors that browsers start with: in Appearance, **Use these for new browsers** makes the ones in use the default for every browser whose person has not chosen their own, guests' included (**Reset** goes back to Pocket and the desktop's colors).
+Each person chooses for each browser, as for the rest of Appearance. Guests choose too. Only the owner adds, changes, and removes themes. The owner can also choose the theme and colors that browsers start with: in Appearance, **Use these for new browsers** makes the ones in use the default for every browser whose person has not chosen their own, guests' included (**Reset** goes back to Pocket and Pocket neutral). With no default and no choice, a browser starts with **Pocket** in **Pocket neutral**, the greys the look is drawn for (**Pocket neutral light** is its light half, a card of its own under Colors; neither follows the system's light or dark). **Desktop** stays one of the colors to choose.
 
 Besides Appearance: the launcher's **Themes** (Ctrl/⌘+K, then `#`) lists the themes before the colors, and `/theme <name>` in the message box chooses a theme by its name (`/theme paper`), or else colors (`/theme gruvbox`, `/theme desktop`).
 
 ## Make a theme
 
-1. Open Appearance: the palette button on the rail, Menu → **Appearance**, or **Appearance** in the launcher (Ctrl/⌘+K).
+1. Open Appearance: Menu → **Appearance**, or **Appearance** in the launcher (Ctrl/⌘+K).
 2. Choose the theme to start from, and tap **Duplicate**. Give it a name. Pi Pocket copies it into a folder of its own and chooses it. **Duplicate colors** does the same for the colors in use.
 3. Tap **Edit with Pi**. A session starts in the theme's folder, with a message ready that tells Pi where this guide is. Say what you want: "make my messages bubbles on the right", "a warmer accent", "a square message box".
 
@@ -27,7 +27,7 @@ Each save shows at once in every tab that uses the theme. The page does not relo
 
 You can also edit the folder yourself: `~/.pi-pocket/themes/<id>/` (or `themes/` in `PI_POCKET_DIR`). It is the one place in the data folder, with `extensions/`, that you edit by hand. **Remove** moves a theme's folder to `themes/.removed/`, so you can get it back from there. Pi Pocket never deletes what is in `.removed/`, so it grows: delete the folders there you no longer want.
 
-A copy of Pocket starts with a `theme.css` that lists every token with its value, commented out. Take the comment marks off a token and change its value. Leave the others commented out, so they follow the app's updates.
+A copy of Pocket starts with Pocket's own `theme.css`. Change a token's value, or add rules for the app's parts. Updates change Pocket's files, not yours. For example, a copy of the “C · Bold” look from 0.31.0 keeps its own corner sizes. A token the file does not set follows the app.
 
 ## The folder
 
@@ -144,7 +144,7 @@ Use the tokens and parts in [the reference](reference/theme-surface.md). The app
 - **Text, not words.** Never select on what an element says (`[aria-label="Send"]`, `[title=…]`): the app's words change, and will come in other languages. Put no words in `content:`.
 - **Right to left.** Prefer `margin-inline-start` to `margin-left`, and so on.
 - **Order.** `order` and `flex-direction: row-reverse` move what shows, not the order keys reach it. Move whole regions, not parts of a reading flow. The app reads where the sidebar and the drawer are: a sidebar a theme puts on the right gets its resize handle on its left edge, and a drawer on the right closes with a swipe to the right. Other panels (Files, Browser, PiP) and phones' bottom sheets keep their place and their gestures: keep them where they are.
-- **Width.** Give `--transcript-width` as a share of the pane with a floor (`clamp(720px, 72%, 1200px)`), so a wide screen gets room and a phone keeps its own. It is the theme's while Appearance's Width is Comfortable; Wide and Full are the person's choice, set inline over the theme's (`<html data-width>` says which). Do not mark the widths `!important`. A reply's code blocks and tables may run wider than the column, up to the pane's room: a theme that frames the column should let them.
+- **Width.** Give `--transcript-width` as a share of the pane with a floor (`clamp(720px, 72%, 1200px)`), so a wide screen gets room and a phone keeps its own. It is the theme's while Appearance's Width is Comfortable; Wide and Full are the person's choice, set inline over the theme's (`<html data-width>` says which). Do not mark the widths `!important`. A reply's code blocks may run wider than the column, up to the pane's room: a theme that frames the column should let them. Markdown tables stay in the column and scroll inside their own box when needed.
 - **Focus.** Keep a visible focus ring: change `--focus-ring`'s color, never take the ring away.
 - **Every condition.** A rule you write for a property replaces the app's rule for it on phones, on touch screens, and on hover too: the app's media queries are in the layer under yours. Write your own `@media` rules where the app has them. Text fields stay 16px on touch screens whatever you set, as iOS zooms into smaller ones.
 - **Pseudo-elements.** Most parts' `::before` and `::after` are yours; a few are the app's (tap areas, the timeline's rule): [the reference](reference/theme-surface.md#pseudo-elements-the-app-uses) lists them.
@@ -198,7 +198,10 @@ To share one of your own themes, choose it in Appearance and tap **Share…**. P
 
 ## Themes that come with Pi Pocket
 
-Two come with it: **Pocket**, the app's own look, and **Lantern**, a calm, warm dark theme with colors of its own (`web/themes/lantern/`: `frame.css` is its frame, `direction.css` and `colors.toml` its turns and palette). Built-in themes are folders in `web/themes/<id>/`, in the same format. They cannot be edited or removed from the app: duplicate one to change it. A change to one is a change to Pi Pocket's code ([self-editing.md](../self-editing.md)).
+- **Pocket** (`web/themes/pocket/theme.css`) uses the selected palette for its backgrounds, text, and status colors. With Pocket neutral, coral marks the active place and primary action. Blue marks links and keyboard focus. Since 0.36.0, Pocket sets `--r-card` to 12 px, `--r-window` to 14 px, and `--r-sheet` to 16 px. Tiled windows on wide screens use a 16 px radius instead of `--r-window`. The message box floats below the conversation.
+- **Lantern** is a warm dark theme with colors of its own. In `web/themes/lantern/`, `frame.css` sets the layout, `direction.css` styles the turns, and `colors.toml` sets the palette.
+
+Built-in themes are folders in `web/themes/<id>/`, in the same format. They cannot be edited or removed from the app: duplicate one to change it. A change to one is a change to Pi Pocket's code ([self-editing.md](../self-editing.md)).
 
 ## Stability
 

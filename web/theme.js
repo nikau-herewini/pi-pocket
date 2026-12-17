@@ -11,9 +11,13 @@ const KEY = "pocket.appearance";
 const CACHE = "pocket.themeCache";
 const DESKTOP_CACHE = "pocket.desktopTheme";
 const PINNED = "pocket.pinned";
+
+/** The colors of a browser that chose none and has no owner's default: Pocket's own greys (`themes.js`). */
+export const DEFAULT_COLORS = "pocket-neutral";
+/** The palette for colors that are not here: a theme folder that went, or "Desktop" on a machine without one. */
 const FALLBACK = "tokyo-night";
 
-/** The app's own look, which every theme builds on: it loads no stylesheet. */
+/** The app's own look, which every theme builds on. Its folder (`web/themes/pocket/`) is the look; others load theirs instead. */
 export const BASE_LOOK = "pocket";
 
 /** The conversation's text size in pixels: anything from MIN_TEXT to MAX_TEXT, in steps of STEP_TEXT. */
@@ -32,12 +36,15 @@ export function textSizeOf(value) {
     return Math.min(MAX_TEXT, Math.max(MIN_TEXT, Math.round(size / STEP_TEXT) * STEP_TEXT));
 }
 
+const SIDEBAR_WIDTH = 376;
+
 const DEFAULTS = {
     /**
      * The colors: "desktop" follows the Omarchy theme of the machine Pi Pocket runs on; otherwise a key of THEMES, or the
-     * id of a theme folder with a colors.toml. (Its name is from before themes were folders.)
+     * id of a theme folder with a colors.toml. (Its name is from before themes were folders.) Until someone chooses, the
+     * owner's default, or Pocket neutral.
      */
-    theme: "desktop",
+    theme: DEFAULT_COLORS,
     /** The theme: a theme folder's id, or "pocket", the app's own look. */
     look: BASE_LOOK,
     /** Wide screens: the sidebar and the conversation as Hyprland windows, with gaps and borders. */
@@ -60,8 +67,6 @@ const DEFAULTS = {
     width: "comfortable",
     /** The sidebar on wide screens: "open", or "rail" (icons and numbered sessions only). */
     sidebar: "open",
-    /** The open sidebar's width, its borders, the rail, and the list's: a 254px list. */
-    sidebarWidth: 312,
     /**
      * How sessions are switched: false for the sidebar's list; true for tabs, a strip of the numbered sessions above the
      * conversation (`session-tabs.js`), which Appearance pairs with the folded sidebar.
@@ -78,14 +83,25 @@ const DEFAULTS = {
     peeks: false,
     /** How fast the last answer came, in the status line under the message box. Off until turned on. */
     speed: false,
-    /** Pi's current thought above the live line, and its finished thoughts open. Off until turned on. */
-    showThinking: false,
+    /**
+     * Pi's thinking, as "off" (none drawn), "folded" (drawn as a line, or the live thought's chevron, and its words
+     * once opened by hand), or "open" (the live thought as it streams, and the finished ones' words). Off until turned
+     * on.
+     */
+    showThinking: "off",
+    /** The mode Alt+T and the launcher turn Show thinking on to: the last one that showed it ("folded" or "open"). */
+    showThinkingLast: "open",
     /**
      * Pi's thinking and tool calls stay folded into their one line until opened, also while they run and in the newest
-     * turn; off, the newest turn's groups open as they come. A group opened or closed by hand keeps that choice, and a
-     * thought alone in its group still follows Show thinking. Off until turned on.
+     * turn, and a thought alone in its group keeps its words shut; off, the newest turn's groups open as they come. A
+     * group opened or closed by hand keeps that choice. Off until turned on.
      */
     foldActivity: false,
+    /**
+     * A lesson Pi saved, changed, or forgot that still waits for a decision, in an activity group that is folded: "card",
+     * its Approve card under the group's line; or "badge", a badge on the line that says how many wait.
+     */
+    foldedLessons: "card",
     /** A Reply button by words selected in one of Pi's replies, which quotes them in the next message. On by default. */
     quoteReply: true,
     /** PiP's orb by those words, beside Reply if it shows, which asks PiP about them instead. On by default. */
@@ -94,11 +110,22 @@ const DEFAULTS = {
     quoteStyle: "fade",
     /**
      * Going back to a session that changed while this tab was away: wait behind the loading screen until its updates
-     * come, then show it whole. Off, the tab's copy of it shows at once and the updates slide in (`holdsFor` in store.js).
+     * come, then show it whole. Off, the tab's copy of it shows at once and the updates slide in (`holdsFor` in view-cache.js).
      */
     waitForUpdates: false,
     /** This browser's own layout of each slot (`slots.js`): `{ [slot]: { order: [ids], hidden: { [id]: boolean } } }`. */
     layout: {},
+    /** Shortcut ids pinned directly to the rail (`ext:<module>:<id>` or `core:<id>`), in pin order. */
+    railPins: [],
+    /** Assistant mode: hold its shortcut to talk to PiP in a dimmed voice overlay. On by default. */
+    assistantMode: true,
+    /**
+     * Assistant mode's shortcut, `{ code, ctrl, alt, shift, meta }` matched on `event.code`, or null for the platform's
+     * default (`assistant-shortcut.js`).
+     */
+    assistantShortcut: null,
+    /** Spoken replies in Assistant mode, when a speech extension (`pocket.speech`) is active. Off by default. */
+    assistantSpeak: false,
 };
 
 function readJson(key, fallback) {
@@ -117,35 +144,52 @@ const lightQuery = matchMedia("(prefers-color-scheme: light)");
 
 /** Set once this browser's saved look has the sidebar's width for the rail beside the list. */
 const RAIL_KEY = "pocket.railBeside";
-/** Set once this browser's saved look has the soft tiles' text size and sidebar. */
+/** Version 1 moved to soft tiles, 2 retired the Places width, 3 saves only explicit resizes. */
 const SOFT_KEY = "pocket.softTiles";
 
-/**
- * What this browser saved. The sidebar's usual width was 300 before the rail went beside the list, then 324, and is
- * 312 with soft tiles. The text size was the whole app's, 12 to 16; it is now the conversation's, a step larger.
- */
+/** What this browser saved. Earlier versions stored the default width even without a resize. */
 function savedPrefs() {
     const saved = readJson(KEY, {});
 
-    if (localStorage.getItem(SOFT_KEY) !== null) {
+    // Show thinking was a switch until it had three choices: true showed every thought open.
+    if (typeof saved.showThinking === "boolean") {
+        saved.showThinking = saved.showThinking ? "open" : "off";
+        localStorage.setItem(KEY, JSON.stringify(saved));
+    }
+
+    const version = localStorage.getItem(SOFT_KEY);
+
+    if (version === "3") {
         return saved;
     }
 
-    // Either usual width, the one from before the rail went beside the list too.
-    const usual =
-        saved.sidebarWidth === 324 ||
-        (saved.sidebarWidth === 300 && !localStorage.getItem(RAIL_KEY));
-    const next = {
-        ...saved,
-        ...(usual && { sidebarWidth: DEFAULTS.sidebarWidth }),
-        ...(typeof saved.text === "number" && { text: saved.text + 1 }),
-    };
+    if (version === null) {
+        if (
+            saved.sidebarWidth === 324 ||
+            (saved.sidebarWidth === 300 && !localStorage.getItem(RAIL_KEY))
+        ) {
+            delete saved.sidebarWidth;
+        }
 
-    localStorage.setItem(RAIL_KEY, "1");
-    localStorage.setItem(SOFT_KEY, "1");
-    localStorage.setItem(KEY, JSON.stringify(next));
+        if (typeof saved.text === "number") {
+            saved.text += 1;
+        }
 
-    return next;
+        localStorage.setItem(RAIL_KEY, "1");
+    }
+
+    // A width that was the default in a different version is a deliberate choice here.
+    if (
+        (version === "1" && saved.sidebarWidth === 432) ||
+        (version === "2" && saved.sidebarWidth === 344)
+    ) {
+        delete saved.sidebarWidth;
+    }
+
+    localStorage.setItem(KEY, JSON.stringify(saved));
+    localStorage.setItem(SOFT_KEY, "3");
+
+    return saved;
 }
 
 /**
@@ -161,8 +205,8 @@ const WIDTHS = {
     full: { "--transcript-width": "100%", "--composer-width": "100%" },
 };
 
-/** The open sidebar's width as it shows: the rail and its borders, and a list 204–464px wide. */
-const sidebarWidth = (p) => `${Math.min(524, Math.max(264, p.sidebarWidth))}px`;
+/** Keep previously chosen narrow widths, and allow room for the labeled rail beside a 464px list. */
+const sidebarWidth = (p) => `${Math.min(556, Math.max(264, p.sidebarWidth))}px`;
 
 /** This browser's own choices: what it saved, over the defaults. */
 let own = { ...DEFAULTS, ...savedPrefs() };
@@ -170,8 +214,8 @@ let own = { ...DEFAULTS, ...savedPrefs() };
 /** Which of the theme (`look`) and the colors (`theme`) this browser's person chose; the rest follow the owner's default. */
 const CHOSEN = "pocket.themeChosen";
 const chosen = readJson(CHOSEN, null) ?? {
-    // From before there were defaults: colors other than the desktop's were someone's choice.
-    theme: own.theme !== DEFAULTS.theme,
+    // From before there were defaults: colors other than the desktop's (then the default) were someone's choice.
+    theme: own.theme !== "desktop" && own.theme !== DEFAULTS.theme,
     look: own.look !== DEFAULTS.look,
 };
 
@@ -188,8 +232,11 @@ function inForce() {
 
     return {
         ...own,
+        sidebarWidth: own.sidebarWidth ?? SIDEBAR_WIDTH,
         ...(fallback && !chosen.look ? { look: fallback.look } : {}),
-        ...(fallback && !chosen.theme ? { theme: fallback.colors } : {}),
+        // Colors nobody chose are the owner's default, or else the app's: what this browser saved before it chose none
+        // (the desktop's colors, once the default) does not stand.
+        ...(chosen.theme ? {} : { theme: fallback ? fallback.colors : DEFAULTS.theme }),
     };
 }
 
@@ -200,6 +247,30 @@ store.set({
 });
 
 export const prefs = () => store.state.appearance;
+
+/** Show thinking's choices, as Appearance lists them: its mode, and its name there. */
+export const THINKING_MODES = [
+    ["off", "Off"],
+    ["folded", "Folded"],
+    ["open", "Open"],
+];
+
+/** Show thinking's name in a notice: "Show thinking: Folded." */
+export const thinkingName = (mode) =>
+    THINKING_MODES.find(([value]) => value === mode)?.[1] ?? "Off";
+
+/**
+ * Show thinking off, or back to the way it showed last (Appearance's Folded or Open), for Alt+T and the launcher. Returns
+ * the mode it is now, for the notice.
+ */
+export function toggleThinking() {
+    const mode = prefs().showThinking;
+    const next = mode === "off" ? (prefs().showThinkingLast ?? "open") : "off";
+
+    setPrefs({ showThinking: next, showThinkingLast: mode === "off" ? next : mode });
+
+    return next;
+}
 
 /** The settings that move the windows: with Fluid motion, changing one morphs the layout (`morph`). */
 const MORPHS = new Set(["sidebar", "width", "tiling"]);
@@ -217,8 +288,8 @@ function morph(change) {
         motionLevel() !== "fluid" ||
         typeof document.startViewTransition !== "function" ||
         document.visibilityState !== "visible" ||
-        // The windows would draw over a sheet or the launcher while they move: with one open, change at once.
-        document.querySelector(".overlay, .launcher-overlay")
+        // The windows would draw over a sheet, the launcher, or Assistant mode while they move: change at once.
+        document.querySelector(".overlay, .launcher-overlay, .assistant-overlay")
     ) {
         return false;
     }
@@ -307,6 +378,28 @@ export function movePin(id, last) {
     store.set({ pinned });
 }
 
+// ─── Pinned rail shortcuts (this browser) ────────────────────────────────────────
+
+/** Shortcut ids pinned to the rail, in pin order. */
+export function railPins() {
+    const list = prefs().railPins;
+
+    return Array.isArray(list) ? list : [];
+}
+
+/** Whether shortcut `id` is pinned directly to the rail. */
+export function isRailPinned(id) {
+    return railPins().includes(id);
+}
+
+/** Pin or unpin shortcut `id` on the rail. */
+export function toggleRailPin(id) {
+    const current = railPins();
+    const next = current.includes(id) ? current.filter((each) => each !== id) : [...current, id];
+
+    setPrefs({ railPins: next });
+}
+
 // ─── Palettes ───────────────────────────────────────────────────────────────────
 
 /** The palette a theme id means: a bundled theme, or the desktop's (falling back when there is none). */
@@ -374,22 +467,29 @@ const themesListed = () => Array.isArray(store.state.themeList);
 
 // ─── Theme folders ──────────────────────────────────────────────────────────────
 
-/** The theme folder this browser uses: the one it chose, if the server offers it; else the app's own look. */
+/**
+ * The theme folder this browser uses: the one it chose, if the server offers it, and Pocket's own when it lists one
+ * with a stylesheet (a server that does not leaves the app's own CSS as it is). None in safe mode.
+ */
 function lookOf(id = prefs().look) {
-    if (safeMode() || id === BASE_LOOK) {
+    if (safeMode()) {
         return null;
     }
 
+    const usable = (each) => each.usable && each.css.length > 0;
+    const list = store.state.themeList ?? [];
+
+    // A chosen theme that is gone or cannot load falls back to Pocket's own look, which is a theme folder too.
     return (
-        store.state.themeList?.find(
-            (each) => each.id === id && each.usable && each.css.length > 0,
-        ) ?? null
+        list.find((each) => each.id === id && usable(each)) ??
+        list.find((each) => each.id === BASE_LOOK && usable(each)) ??
+        null
     );
 }
 
 /** The stylesheets of the theme this tab shows, or null while the server has not listed them yet. */
 function themeSheets() {
-    if (safeMode() || prefs().look === BASE_LOOK) {
+    if (safeMode()) {
         return [];
     }
 
@@ -480,8 +580,10 @@ export function lookLabel() {
     const palette = paletteOf();
     const colors = palette.desktop ? `${palette.name} (desktop)` : palette.name;
 
-    return look && prefs().theme.split("@")[0] === look.id
-        ? look.name
+    // Pocket with the colors it starts with is "Pocket", as a theme with its own colors is named once.
+    return (look && prefs().theme.split("@")[0] === look.id) ||
+        (prefs().look === BASE_LOOK && palette.id === DEFAULT_COLORS)
+        ? (look?.name ?? "Pocket")
         : `${look?.name ?? "Pocket"} · ${colors}`;
 }
 
@@ -613,7 +715,9 @@ export function apply() {
     const cached = readJson(CACHE, {});
     // Colors of a theme folder before the server listed them: keep what index.html put on the page from the cache.
     const palette = paletteKnown(p.theme) ? paletteOf() : null;
-    const vars = palette ? themeVars(palette) : (cached.palette ?? themeVars(paletteOf(FALLBACK)));
+    const vars = palette
+        ? themeVars(palette)
+        : (cached.palette ?? themeVars(paletteOf(DEFAULT_COLORS)));
 
     if (palette) {
         setPalette(vars);

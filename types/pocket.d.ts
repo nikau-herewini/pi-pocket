@@ -14,9 +14,17 @@
  * fails when this file and Pi Pocket's code do not agree.
  */
 import type { Context } from "@earendil-works/chord/context";
-import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type {
+    Api,
+    ClassifierAnswer,
+    ClassifierQuestion,
+    ImageContent,
+    Model,
+    ModelThinkingLevel,
+} from "@earendil-works/pi-ai";
 import type { ProviderConfig, Skill } from "@earendil-works/pi-coding-agent";
 import type {
+    CompactionResult,
     ConversationId,
     DocumentReader,
     Extension,
@@ -92,6 +100,13 @@ export interface Module {
      * @since 0.14.0
      */
     pocketApi?: number;
+    /**
+     * True: the module's extensions also go to PiP's conversation, while the module is on. An extension with an
+     * `afterRun` hook cannot go there: the module is refused. An older Pi Pocket ignores it.
+     * @since 0.33.0
+     * @experimental
+     */
+    pip?: boolean;
 }
 
 /**
@@ -120,6 +135,59 @@ export interface WorkspaceProvider {
     env(cwd: string): ExecutionEnv;
     /** @experimental @since 0.28.0 */
     resolveCwd(cwd: string, signal?: AbortSignal): Promise<string>;
+    /**
+     * Marks workspaces of this scheme as untrusted sandboxes enforced by core: blocks host tools and host browser,
+     * skips host `commandEnv` injection, restricts memory writes to session scope, and forbids moving across the
+     * isolation boundary.
+     * @experimental @since 0.31.0
+     */
+    readonly isolated?: boolean;
+    /**
+     * Called when no active session remains on `cwd` (after archive or removal) so the provider can stop or clean up
+     * resources for that workspace.
+     * @experimental @since 0.31.0
+     */
+    disposeWorkspace?(cwd: string): Promise<void> | void;
+    /**
+     * Returns a human-readable reason when `cwd` can no longer accept work (for example, after a sandbox is deleted),
+     * or `undefined` while the workspace is available.
+     * @experimental @since 0.31.0
+     */
+    unavailable?(cwd: string): string | undefined;
+}
+
+/**
+ * What one `host.classify` call takes: what the model judges, and what it answers.
+ * @since 0.31.0
+ * @experimental
+ */
+export interface ClassifyRequest {
+    /**
+     * The classifier model, `provider/modelId`; the id may hold more slashes. A chat model is refused. Left out, or
+     * empty, the call uses the classifier model the owner chose in Providers, and throws when there is none.
+     * @since 0.31.0
+     * @experimental
+     */
+    model?: string;
+    /**
+     * What the model judges.
+     * @since 0.31.0
+     * @experimental
+     */
+    state: Record<string, unknown>;
+    /**
+     * Images judged together with `state`. Only classifier models whose input accepts images answer them.
+     * @since 0.31.0
+     * @experimental
+     */
+    images?: ImageContent[];
+    /**
+     * What it answers, by question id, with the shapes of pi-ai's `ClassifierQuestion`: a choice, a score, or
+     * yes/no. At least one.
+     * @since 0.31.0
+     * @experimental
+     */
+    questions: Record<string, ClassifierQuestion>;
 }
 
 /**
@@ -191,6 +259,24 @@ export interface Host {
      * @since 0.13.1
      */
     modelProblem(ref: ModelRef, fresh?: boolean): Promise<string | undefined>;
+    /**
+     * The classifier model the owner chose in Providers, as `provider/modelId`, or undefined when none is chosen. Pi
+     * Pocket names no classifier on its own.
+     * @since 0.31.0
+     * @experimental
+     */
+    classifierModel(): string | undefined;
+    /**
+     * One classifier-model call: typed `questions` about `state`, answered by the classifier that `request.model` names
+     * (TypeSafe's Jev, Cloudflare's Clef, OpenAI's GPT-6 Luna), or by the owner's chosen classifier when it names
+     * none. It runs through Pi's model runtime with the owner's stored provider sign-ins and keys, exactly as a
+     * session's own model calls do. It throws when no classifier is named or chosen, when the model is not a
+     * classifier here, when its provider has no stored sign-in or key, or when the call fails. It never wakes a
+     * session.
+     * @since 0.31.0
+     * @experimental
+     */
+    classify(request: ClassifyRequest): Promise<Record<string, ClassifierAnswer>>;
     /**
      * Registers a model provider with Pi's model runtime, as a Pi extension does. `config` is Pi's own provider
      * configuration, including the models it starts with and how it refreshes them. The last registration of a name
@@ -314,6 +400,13 @@ export interface Host {
      * @experimental
      */
     readonly sessions: Sessions;
+    /**
+     * Compacts a session's context for the person Pi works for there, with the checks of a person's compaction.
+     * Check that it is there on an older server.
+     * @since 0.33.0
+     * @experimental
+     */
+    readonly compaction: Compaction;
     /**
      * Makes text from other places safe for Pi to read.
      * @since 0.14.0
@@ -497,6 +590,19 @@ export interface AppEvents {
          * @experimental
          */
         failure?: string;
+        /**
+         * Why a session's run was stopped, only when `outcome` is `aborted` and Pi Pocket knows: a person's Stop, its
+         * lead, a spend limit, an Interrupt, lost access, or the stall watch. `who` is the person, `note` the lead's
+         * reason, the limit, or how long it made no progress.
+         * @since 0.33.0
+         * @experimental
+         */
+        stop?: {
+            by: "person" | "lead" | "spend" | "interrupt" | "access" | "deadline";
+            who?: string;
+            note?: string;
+            at: number;
+        };
     };
 }
 
@@ -1067,6 +1173,11 @@ export interface InboxDelivery {
     sender?: { name: string; id?: string; trusted?: boolean };
     /** A cap of messages an hour for one source (`bucket`), counted in memory across every caller; at most 600. */
     limit?: { bucket: string; perHour: number };
+    /**
+     * How the message lands: `steer` joins the run that is going at its next tool round, and `followUp` waits for its
+     * end. Without one it is kept for Pi's next pause.
+     */
+    mode?: "steer" | "followUp";
 }
 
 /**
@@ -1098,7 +1209,9 @@ export interface LinkedSessions {
      * an older Pi Pocket ignores it, and starts the session in the source's folder. A blank `cwd` counts as none; a
      * relative one resolves against the server process's folder, not the source's. `answers` (since 0.29.0) says
      * whether its final answer comes back to the source by itself: false when the source turned its answers off with
-     * `reports`. An older Pi Pocket does not return it.
+     * `reports`. An older Pi Pocket does not return it. With `worktree` (since 0.33.0), it works in a git worktree of
+     * its own made from that folder, and `worktree` in the result names it; a folder outside a git repository, a
+     * remote workspace, or a sandbox is refused.
      * @since 0.14.0
      * @experimental
      */
@@ -1110,32 +1223,47 @@ export interface LinkedSessions {
             model?: string;
             thinking?: string;
             cwd?: string;
+            worktree?: boolean;
         },
         key: string,
-    ): Promise<{ session: ConversationId; address: string; answers?: boolean }>;
+    ): Promise<{
+        session: ConversationId;
+        address: string;
+        answers?: boolean;
+        worktree?: { path: string; branch: string };
+    }>;
     /**
      * Sends `message` to the linked session at the address `to`: at its next pause (since 0.28.0; before, only with
      * `steer: true`), or with `steer: false` after its run. `answers` (since 0.28.0) says whether its final answer comes
      * back to the source by itself, which it does when the source started it; otherwise the message asks it to reply
-     * when an answer is needed. An older Pi Pocket does not return it.
+     * when an answer is needed. An older Pi Pocket does not return it. `busy` says whether it was at work, and
+     * `queued` how many messages wait in its queue before this one (since 0.33.0).
      * @since 0.14.0
      * @experimental
      */
     send(
         source: ConversationId,
-        request: { to: string; message: string; steer?: boolean },
+        request: { to: string; message: string; steer?: boolean; interrupt?: boolean },
         key: string,
-    ): Promise<{ answers?: boolean }>;
+    ): Promise<{ answers?: boolean; busy?: boolean; queued?: number }>;
     /**
-     * Stops the run of the linked session at the address `to`, and withdraws what waits in its queue. When it is idle,
-     * it has no run to stop, and the call only withdraws the queue. `busy` says whether it was working.
+     * Stops the run of the linked session at the address `to`. Since 0.33.0 only the session that started it may, with
+     * no turn, plan mode off, or room under a spend limit needed; the messages that agents queued there are withdrawn
+     * (`withdrawn`), a person's own are held, and its background jobs stop too (`jobs`) unless `keepJobs`; no run-end
+     * report follows. `busy` says whether it was working. Before 0.33.0 any team member could stop it, with the checks
+     * of `send`, and agents' messages were held.
      * @since 0.28.0
      * @experimental
      */
-    stop(source: ConversationId, request: { to: string }, key: string): Promise<{ busy: boolean }>;
+    stop(
+        source: ConversationId,
+        request: { to: string; reason?: string; keepJobs?: boolean },
+        key: string,
+    ): Promise<{ busy: boolean; withdrawn?: number; jobs?: { id: string; command: string }[] }>;
     /**
      * Archives the linked session at the address `to`, or brings it back when `archived` is false. `archived` says
-     * whether it is archived now. `repeating` is how many of its repeating schedules keep running.
+     * whether it is archived now. `repeating` is how many of its repeating schedules keep running. Since 0.33.0 only
+     * the session that started it may.
      * @since 0.28.0
      * @experimental
      */
@@ -1144,6 +1272,18 @@ export interface LinkedSessions {
         request: { to: string; archived?: boolean },
         key: string,
     ): Promise<{ archived: boolean; repeating: number }>;
+    /**
+     * Explicitly accepts an eligible direct worktree worker's result without archiving or hiding it, scheduling
+     * clean worktree release after the owner's configured inactivity delay. Only the session that started it may call
+     * it, and follow-up activity cancels the pending release.
+     * @since 0.36.0
+     * @experimental
+     */
+    accept?(
+        source: ConversationId,
+        request: { to: string },
+        key: string,
+    ): Promise<{ accepted: boolean; scheduled: boolean; delayHours?: number }>;
     /**
      * Sets whether `source`, as a lead, takes the final answers of the sessions it started when their runs end.
      * `take: false` turns them off for every one: old, new, archived. Then `send` from `source` returns
@@ -1195,6 +1335,29 @@ export interface Sessions {
 }
 
 /**
+ * Compaction of a session's context that an extension asks for. Each call acts as the person Pi works for in
+ * `source`, with the checks of that person's own compaction. One compaction runs at a time in a session. A call again
+ * with the same `key` returns what the first call returned, and starts nothing.
+ * @since 0.33.0
+ * @experimental
+ */
+export interface Compaction {
+    /**
+     * Starts compacting the context of `source`, with `instructions` for the summary. `reason` (default `"manual"`)
+     * is what the compaction's entry and status record: `"threshold"` for a compaction that a policy starts.
+     * `"running"`: a compaction ran there already, and `taskId` is its task; nothing new starts. Wait for the task to
+     * know how it ended.
+     * @since 0.33.0
+     * @experimental
+     */
+    start(
+        source: ConversationId,
+        request: { instructions?: string; reason?: "manual" | "threshold" },
+        key: string,
+    ): Promise<{ status: "started" | "running"; taskId: TaskId<CompactionResult> }>;
+}
+
+/**
  * A linked session, as `list` gives it to the session that asks.
  * @since 0.14.0
  * @experimental
@@ -1237,6 +1400,55 @@ export interface LinkedSession {
      * @experimental
      */
     failed?: string;
+    /**
+     * Why its last run was stopped, while it is idle after it, when Pi Pocket knows; with the same condition as
+     * `title`, as are the fields below.
+     * @since 0.33.0
+     * @experimental
+     */
+    stopped?: NonNullable<AppEvents["run.ended"]["stop"]>;
+    /**
+     * It waits for a person: an approval or a question.
+     * @since 0.33.0
+     * @experimental
+     */
+    waiting?: true;
+    /**
+     * How many messages wait in its queue.
+     * @since 0.33.0
+     * @experimental
+     */
+    queued?: number;
+    /**
+     * How many background jobs run there now.
+     * @since 0.33.0
+     * @experimental
+     */
+    jobs?: number;
+    /**
+     * While it works: when its run started.
+     * @since 0.33.0
+     * @experimental
+     */
+    since?: number;
+    /**
+     * While it works: what it waits on now, in words ("its bash call", "its model").
+     * @since 0.33.0
+     * @experimental
+     */
+    doing?: string;
+    /**
+     * Worktree lifecycle state for a worktree worker (`active`, `accepted`, `releasing`, or `released`), with the
+     * same audience condition as `title`. `history` is true only for an authorized direct lead of a released
+     * lead-accepted worker whose bounded history can be read.
+     * @since 0.36.0
+     * @experimental
+     */
+    worktree?: {
+        branch: string;
+        state: "active" | "accepted" | "releasing" | "released";
+        history?: true;
+    };
 }
 
 /**
@@ -1305,6 +1517,18 @@ export interface WebRequest {
      * @experimental
      */
     createSession(request: { cwd: string; title?: string }): Promise<{ id: number }>;
+    /**
+     * Archives or unarchives a session from an owner-only route.
+     * @since 0.31.0
+     * @experimental
+     */
+    archiveSession?(id: number, archived?: boolean): Promise<void>;
+    /**
+     * Returns the owner's default working directory and favorite project folders.
+     * @since 0.31.0
+     * @experimental
+     */
+    folders?(): Promise<{ defaultCwd: string; favorites: string[] }>;
     /**
      * The request's method.
      * @since 0.14.0
@@ -1463,6 +1687,9 @@ export interface ConversationWebRequest extends WebRequest {
 
 /**
  * Answers a route's requests. The value it returns goes back as JSON (`undefined` as `{}`).
+ * Since 0.32.0 (experimental), a handler can also return a Web `Response` to stream binary or chunked data; only
+ * `content-type`, `content-disposition`, `cache-control`, and `x-*` headers are forwarded and `3xx` statuses are
+ * refused with a `500`.
  * @since 0.14.0
  */
 export type WebHandler = (request: WebRequest) => unknown;
@@ -1753,6 +1980,14 @@ export interface Web {
      * @experimental
      */
     presentEntry(spec: PresentEntry): void;
+    /**
+     * Adds a component to surfaces (Pi's cards, the `ui` tool), while the module is on. `type` is
+     * `x.<module>.<Name>`. The server checks a card's use of it against `props` and `bind`; its browser half is
+     * `pocket.surfaceComponent`.
+     * @since 0.31.0
+     * @experimental
+     */
+    surfaceComponent(spec: SurfaceComponentSpec): void;
     /**
      * Sends an event to the browser module: to everyone it loads for, or to the person `to`. It never throws.
      * @since 0.14.0
@@ -2106,6 +2341,21 @@ export interface SheetSpec<P extends object = object> {
      * @since 0.14.0
      */
     wide?: boolean;
+    /**
+     * Its width on a desktop, for what it holds: `small` (a confirm, 1 or 2 fields), `form` (settings and forms), `list`
+     * (a list or a manager of items), or `wide` (a list at the left and a detail at the right). Another value is `form`.
+     * It takes the place of `wide` there. Phones and tablets show the sheet as before.
+     * @since 0.35.0
+     * @experimental
+     */
+    size?: "small" | "form" | "list" | "wide";
+    /**
+     * With `true`, this sheet is the module's own settings view, so the Extensions inspector links to it instead of
+     * rendering a duplicate generic settings form. Safe mode and unloaded modules still fall back to the generic form.
+     * @since 0.34.0
+     * @experimental
+     */
+    settings?: boolean;
 }
 
 /**
@@ -2395,7 +2645,8 @@ export interface SessionChipsSpec {
      */
     id: string;
     /**
-     * The chips for a session: up to 6 show. Keep it fast, and do not call `pocket` in it.
+     * The chips for a session: up to 10 show (6 before 0.33.0), wrapped onto as many lines as they need. Keep it fast,
+     * and do not call `pocket` in it.
      * @since 0.20.0
      * @experimental
      */
@@ -2430,7 +2681,8 @@ export type SessionActionSpec = (
      */
     access?: "steer" | "view";
     /**
-     * The name of one of the app's icons. An action with an icon is also a button on rows, where a mouse hovers.
+     * The name of one of the app's icons. It draws on rows only with `row: true`: otherwise the action shows by its
+     * label in the row's menu, its long-press sheet, and the selection bar.
      * @since 0.20.0
      * @experimental
      */
@@ -2441,6 +2693,14 @@ export type SessionActionSpec = (
      * @experimental
      */
     iconPath?: string;
+    /**
+     * Also draws the action as a button with its icon at the right end of each session row, shown on hover or keyboard
+     * focus in the row (not on touch screens, where the long-press sheet has it). A row shows the first 2. Its `run`
+     * gets `[id]`, that row's session.
+     * @since 0.32.0
+     * @experimental
+     */
+    row?: boolean;
 };
 
 /**
@@ -2676,6 +2936,185 @@ export interface ComposerKeySpec {
 }
 
 /**
+ * A recognizer for the mic in the message boxes, the session's and PiP's. While a module gives one, dictation uses it
+ * in place of the browser's own speech recognition, and the mic shows in browsers that have none.
+ * @since 0.32.0
+ * @experimental
+ */
+export interface DictationSpec {
+    /**
+     * The recognizer's id in the module.
+     * @since 0.32.0
+     * @experimental
+     */
+    id: string;
+    /**
+     * Its name, for the mic's tooltip: "Dictate with <label>".
+     * @since 0.32.0
+     * @experimental
+     */
+    label: string;
+    /**
+     * Makes a new recognizer for one dictation.
+     * @since 0.32.0
+     * @experimental
+     */
+    recognition: () => DictationRecognition;
+}
+
+/**
+ * The part of the Web Speech API's `SpeechRecognition` that dictation uses. The app sets `lang`, `continuous`, and
+ * `interimResults`, sets the handlers, then calls `start`. `stop` ends it and keeps what is heard until `onend`;
+ * `abort` ends it at once.
+ * @since 0.32.0
+ * @experimental
+ */
+export interface DictationRecognition {
+    /**
+     * The language the browser is set to, such as `"en-US"`.
+     * @since 0.32.0
+     * @experimental
+     */
+    lang: string;
+    /**
+     * Always `true`: it listens until it is stopped.
+     * @since 0.32.0
+     * @experimental
+     */
+    continuous: boolean;
+    /**
+     * Always `true`: give results that may still change.
+     * @since 0.32.0
+     * @experimental
+     */
+    interimResults: boolean;
+    /**
+     * Gets all the results so far, each settled (`isFinal`) or not; settled ones come first and do not change.
+     * @since 0.32.0
+     * @experimental
+     */
+    onresult: ((event: DictationResultEvent) => void) | null;
+    /**
+     * Optional normalized microphone level (`0` to `1`), called while listening so visuals such as Assistant mode can
+     * react to the voice without opening a second microphone stream.
+     * @since 0.32.0
+     * @experimental
+     */
+    onlevel?: ((level: number) => void) | null;
+    /**
+     * Gets an error: a Web Speech API code such as `"not-allowed"` or `"audio-capture"`, and words of its own if it
+     * wants. `"aborted"` shows nothing.
+     * @since 0.32.0
+     * @experimental
+     */
+    onerror: ((event: { error: string; message?: string }) => void) | null;
+    /**
+     * Called once when it stops listening, after the last results.
+     * @since 0.32.0
+     * @experimental
+     */
+    onend: (() => void) | null;
+    /**
+     * Starts listening.
+     * @since 0.32.0
+     * @experimental
+     */
+    start(): void;
+    /**
+     * Stops listening, and gives what is still coming as results before `onend`.
+     * @since 0.32.0
+     * @experimental
+     */
+    stop(): void;
+    /**
+     * Stops at once; results that come later are not used.
+     * @since 0.32.0
+     * @experimental
+     */
+    abort(): void;
+}
+
+/**
+ * The results a recognizer gives: each a list of alternatives, of which the app reads the first.
+ * @since 0.32.0
+ * @experimental
+ */
+export interface DictationResultEvent {
+    /**
+     * All results so far, as `SpeechRecognitionResultList` has them.
+     * @since 0.32.0
+     * @experimental
+     */
+    results: ArrayLike<{ readonly isFinal: boolean; readonly 0: { readonly transcript: string } }>;
+}
+
+/**
+ * A speech provider for Assistant mode's spoken replies. When several modules register one, the first in the server's
+ * order is used.
+ * @since 0.32.0
+ * @experimental
+ */
+export interface SpeechSpec {
+    /**
+     * The provider's id in the module.
+     * @since 0.32.0
+     * @experimental
+     */
+    id: string;
+    /**
+     * Its name, shown in App settings beside Spoken replies.
+     * @since 0.32.0
+     * @experimental
+     */
+    label: string;
+    /**
+     * Speaks plain text (Markdown stripped, code blocks replaced by "a code block", capped at about 2,000 characters).
+     * Resolves when playback finishes; aborting `options.signal` must stop playback at once. Reject with an error whose
+     * `name` is `"NotAllowedError"` when the device blocks sound until a tap: the app then keeps the words for a tap
+     * to play, with no error notice. Any other rejection (not an abort) shows an error notice.
+     * @since 0.32.0
+     * @experimental
+     */
+    speak: (text: string, options: SpeechOptions) => Promise<void>;
+    /**
+     * Optional hint called once when PiP's answer first starts streaming (with the plain text so far) so a
+     * server-backed speech engine can warm up, and with `{ prefetch: true }` when a second spoken part is ready
+     * while an earlier acknowledgement is still playing so playback can continue without a gap.
+     * @since 0.32.0
+     * @experimental
+     */
+    prepare?: (text: string, options?: { prefetch?: boolean }) => void;
+    /**
+     * Optional hook called synchronously inside user gestures (holding to talk or turning Spoken replies on) so a
+     * Web Audio provider can create and resume a shared `AudioContext` on mobile browsers.
+     * @since 0.32.0
+     * @experimental
+     */
+    unlock?: () => void;
+}
+
+/**
+ * Options passed to `SpeechSpec.speak`.
+ * @since 0.32.0
+ * @experimental
+ */
+export interface SpeechOptions {
+    /**
+     * Aborted when the user clicks Stop, presses Escape, closes Assistant mode, or starts a follow-up.
+     * @since 0.32.0
+     * @experimental
+     */
+    signal: AbortSignal;
+    /**
+     * Optional callback for the spoken output level (`0` to `1`, around 30 times a second) so Assistant mode's
+     * waveform follows the voice. Without it, the strands move in a gentle synthetic rhythm.
+     * @since 0.32.0
+     * @experimental
+     */
+    onlevel?: (level: number) => void;
+}
+
+/**
  * A place in the app built from named items: `"topbar"` (the buttons after the session's title), `"status"` (the
  * status line under the message box), `"places"` (the tiles of the places and the menu), `"composer"` (the buttons on
  * the left of the message box's row), or `"reply"` (the actions under Pi's answers).
@@ -2725,6 +3164,54 @@ export interface CallSummary {
      * @since 0.14.0
      */
     by?: string;
+}
+
+/**
+ * What `pocket.surfaceComponent` registers: how this browser draws a component the module added with
+ * `web.surfaceComponent` on the server. The renderer is the owner's installed code, never the card's.
+ * @since 0.31.0
+ * @experimental
+ */
+export interface SurfaceRenderSpec {
+    /** The type the server registered, `x.<module>.<Name>`. */
+    type: string;
+    /** What the app renders for each component of that type. */
+    render: ComponentType<SurfaceRenderProps>;
+}
+
+/**
+ * The props of a surface component's renderer. It reads props and data, may bind one value, and makes no new kinds of
+ * action: `act` presses one of the card's own buttons.
+ * @since 0.31.0
+ * @experimental
+ */
+export interface SurfaceRenderProps {
+    /** The component's props as the card gave them, with expressions worked out. */
+    props: Record<string, unknown>;
+    /** The data at the component's `bind` path; undefined without one. */
+    value: unknown;
+    /** Sets the bound value for everyone. The server checks it against the schema `bind` gave. */
+    set(next: unknown): void;
+    /** Presses a Button of the card by its id: only the card's own actions. */
+    act(button: string): void;
+    /** True when the card ended or this person may not use the component. */
+    disabled: boolean;
+}
+
+/**
+ * What `web.surfaceComponent` registers on the server.
+ * @since 0.31.0
+ * @experimental
+ */
+export interface SurfaceComponentSpec {
+    /** `x.<module>.<Name>`: the module's name, then letters and digits. */
+    type: string;
+    /** A pi-schema for the component's props (every key but `type`, `bind`, and `who`). */
+    props: object;
+    /** A pi-schema for the one value it binds (`bind: "/path"`). Without it the component binds nothing. */
+    bind?: object;
+    /** Its plain text for the transcript, an export, a chat, and browsers without its module. Up to 500 characters. */
+    text(props: Record<string, unknown>, data: Record<string, unknown>): string;
 }
 
 /**
@@ -3022,6 +3509,19 @@ export interface Pocket {
      */
     readonly Switch: FunctionComponent<SwitchProps>;
     /**
+     * How long ago a time (ms since the epoch) was, as the app says it: "just now", "5 minutes ago", "3 hours ago",
+     * "2 days ago".
+     * @since 0.32.0
+     * @experimental
+     */
+    formatAgo(at: number): string;
+    /**
+     * A span of time in ms, short, as the app shows it: "18s", "2m 04s", "1h 02m".
+     * @since 0.32.0
+     * @experimental
+     */
+    formatDuration(ms: number): string;
+    /**
      * The person who uses this tab, or null before sign-in.
      * @since 0.14.0
      */
@@ -3035,10 +3535,14 @@ export interface Pocket {
      * Opens a conversation through normal navigation. The server still checks access. With `options.artifact`, it then
      * opens the app's viewer on that artifact of the conversation (at `options.version`, a positive integer, or the
      * latest). It does not say whether the artifact exists: a missing one fails as in the Artifacts sheet. A bad
-     * `artifact` or `version` is ignored.
+     * `artifact` or `version` is ignored. With `options.dictate` (since 0.32.0, experimental), it then starts dictation
+     * in the session's message box once the box shows; a notice says when it cannot.
      * @since 0.16.0
      */
-    openConversation(id: number | string, options?: { artifact?: string; version?: number }): void;
+    openConversation(
+        id: number | string,
+        options?: { artifact?: string; version?: number; dictate?: boolean },
+    ): void;
     /**
      * Hears which session the tab shows: the listener gets its id, or null, now and on each change. Returns how to stop.
      * @since 0.20.0
@@ -3201,11 +3705,30 @@ export interface Pocket {
      */
     composerKey(spec: ComposerKeySpec): Added<ComposerKeySpec>;
     /**
+     * Gives the mic a recognizer of the module's, in place of the browser's speech recognition.
+     * @since 0.32.0
+     * @experimental
+     */
+    dictation(spec: DictationSpec): Added<DictationSpec>;
+    /**
+     * Registers a speech provider for spoken replies in Assistant mode.
+     * @since 0.32.0
+     * @experimental
+     */
+    speech(spec: SpeechSpec): Added<SpeechSpec>;
+    /**
      * Draws matching code fences with a Preact component.
      * @since 0.28.0
      * @experimental
      */
     fence(spec: FenceSpec): Added<FenceSpec>;
+    /**
+     * Draws a component of surfaces (Pi's cards) that the module registered with `web.surfaceComponent`.
+     * Without this module in a browser, the card shows the component's text.
+     * @since 0.31.0
+     * @experimental
+     */
+    surfaceComponent(spec: SurfaceRenderSpec): Added<SurfaceRenderSpec>;
     /**
      * Sets the inline and display math renderer.
      * @since 0.28.0

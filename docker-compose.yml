@@ -34,6 +34,9 @@ services:
             # Uncomment to make Lancet Guard unavailable:
             # PI_POCKET_GUARD: off
             #
+            # Optional container path for managed worktrees. Add a matching writable bind mount.
+            PI_POCKET_WORKTREES_DIR: ${PI_POCKET_WORKTREES_DIR:-}
+            #
             # Provider keys can go here instead of signing in from the app, for example:
             # ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
             # OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -51,6 +54,7 @@ services:
             - ${PI_POCKET_PI_DIR:-./data/pi}:/home/node/.pi
             # Projects Pi works on. This is also where new sessions start.
             - ${PI_POCKET_WORKSPACE:-./data/workspace}:/workspace
+            # - /path/on/host/worktrees:/worktrees
 
         working_dir: /workspace
 

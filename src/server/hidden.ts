@@ -131,6 +131,24 @@ export class HiddenValues {
         return replaceAll(text, this.for(conversationId));
     }
 
+    /** `text` with each value hidden in any of `conversationIds` replaced, longest first. */
+    replaceMany(text: string, conversationIds: readonly (ConversationId | number)[]): string {
+        const roots = new Set<number>();
+
+        for (const conversationId of conversationIds) {
+            const id = Number(conversationId);
+
+            roots.add(id);
+            roots.add(this.#rootOf(id));
+        }
+
+        const values = [...this.#values]
+            .filter((each) => each.conversationId === undefined || roots.has(each.conversationId))
+            .sort((a, b) => b.value.length - a.value.length);
+
+        return replaceAll(text, values);
+    }
+
     /**
      * How much of `text` can be shown before the rest comes, in characters: up to where its end could be the start of a
      * value hidden in the session, and never inside a whole value, so output read in parts still hides a value split
@@ -495,20 +513,23 @@ export function wrapEnv(
     base: ExecutionEnv,
     conversationId: number,
     cwd: string,
-    envs: CommandEnvs,
+    envs: CommandEnvs | undefined,
     hidden: HiddenValues,
 ): ExecutionEnv {
-    if (!envs.any && !hidden.any(conversationId)) {
+    const inject = envs?.any === true;
+
+    if (!inject && !hidden.any(conversationId)) {
         return base;
     }
 
     const exec: ExecutionEnv["exec"] = async (command, options, context) => {
-        const added = envs.any
-            ? await envs.for(
-                  { conversationId, command, cwd: options?.cwd ?? cwd },
-                  context.abortSignal,
-              )
-            : {};
+        const added =
+            envs !== undefined && envs.any
+                ? await envs.for(
+                      { conversationId, command, cwd: options?.cwd ?? cwd },
+                      context.abortSignal,
+                  )
+                : {};
         const stream =
             options?.onOutput !== undefined && hidden.any(conversationId)
                 ? hidden.stream(conversationId, options.onOutput)

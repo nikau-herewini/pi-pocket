@@ -40,7 +40,11 @@ function Group({ group, open }) {
         ${group.entries.map((entry) => {
             const about = `${entry.kind ?? entry.type} · ${formatBytes(entry.size)} · ${timeAgo(entry.updatedAt)}`;
 
-            return html`<button class="overview-row" key=${entry.id} onClick=${() => open(entry)}>
+            return html`<button
+                class="overview-row dialog-row"
+                key=${entry.id}
+                onClick=${() => open(entry)}
+            >
                 <${Icon} name="artifact" size=${16} />
                 <span class="overview-main">
                     <span class="overview-title">${entry.title}</span>
@@ -88,13 +92,13 @@ export function AllArtifactsSheet() {
         });
     };
 
-    return html`<${Sheet} title="All artifacts" onClose=${closeSheet} wide=${true}>
+    return html`<${Sheet} title="All artifacts" onClose=${closeSheet} wide=${true} size="list">
         ${entries === null && failed === null && html`<${Loader} label="Looking" />`}
         ${failed !== null && html`<p class="warn">${failed}</p>`}
         ${
             entries?.length === 0 &&
             html`<p class="muted">
-                No artifacts yet. Ask Pi to build something you can look at: a chart, a demo, a game.
+                No artifacts yet. Ask Pi to create a chart, demo, or page.
             </p>`
         }
         ${bySession(entries ?? []).map(

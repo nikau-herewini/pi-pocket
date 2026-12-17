@@ -3,7 +3,7 @@ import { pipAvailable, quotePip } from "./pip.js";
 import { rangeText } from "./quote-text.js";
 import { quoteReply, showsPip, store } from "./store.js";
 import { prefs } from "./theme.js";
-import { html, Icon } from "./ui.js";
+import { html, Icon, usePresence } from "./ui.js";
 
 /** Which of the pill's buttons show: each has its own switch in Appearance, and PiP's orb needs PiP on. */
 const buttons = () => ({
@@ -17,9 +17,10 @@ const buttons = () => ({
 
 const coarse = matchMedia("(pointer: coarse)").matches;
 const REPLY_WIDTH = 84;
-// The orb, and the line between it and Reply.
-const PIP_WIDTH = 41;
+const PIP_WIDTH = 98;
 const HEIGHT = 32;
+
+const QUOTE_ROOT = ".reply, .step-body, .shell-card, .prompt-body";
 
 function selected() {
     const selection = getSelection();
@@ -29,7 +30,7 @@ function selected() {
     }
 
     const range = selection.getRangeAt(0);
-    const within = (node) => (node.nodeType === 1 ? node : node.parentElement)?.closest(".reply");
+    const within = (node) => (node.nodeType === 1 ? node : node.parentElement)?.closest(QUOTE_ROOT);
     // A triple-click can end the range at the start of the next block: that end does not count.
     const end =
         range.endOffset === 0 && range.endContainer !== range.startContainer
@@ -63,6 +64,13 @@ function selected() {
         top: 0,
         bottom: visualViewport?.height ?? innerHeight,
     };
+    const selectionTop = Math.min(...rects.map((rect) => rect.top));
+    const selectionBottom = Math.max(...rects.map((rect) => rect.bottom));
+
+    if (selectionBottom <= view.top || selectionTop >= view.bottom) {
+        return null;
+    }
+
     const above = first.top - HEIGHT - 8;
     // On a touch screen the system's selection handle hangs under the last line: sit below it.
     const under = last.bottom + (coarse ? 26 : 8);
@@ -75,18 +83,26 @@ function selected() {
     }
 
     if (top < view.top || top + HEIGHT > view.bottom) {
-        return null;
+        const minTop = view.top + 8;
+        const maxTop = view.bottom - HEIGHT - 8;
+
+        if (maxTop < minTop) {
+            return null;
+        }
+
+        top = Math.max(minTop, Math.min(top, maxTop));
     }
 
     const anchor = below ? last.right : first.left;
     const width = (shown.reply ? REPLY_WIDTH : 0) + (shown.pip ? PIP_WIDTH : 0);
     const left = Math.max(8, Math.min(anchor - (below ? width : 0), innerWidth - width - 8));
 
-    return { text, top, left, shown };
+    return { text, top, left, below, shown };
 }
 
 export function QuoteReplyButton() {
     const [at, setAt] = useState(null);
+    const [shownAt, leaving] = usePresence(at, 150);
 
     useEffect(() => {
         let timer = 0;
@@ -121,7 +137,7 @@ export function QuoteReplyButton() {
         };
     }, []);
 
-    if (!at) {
+    if (!shownAt) {
         return null;
     }
 
@@ -135,7 +151,7 @@ export function QuoteReplyButton() {
             return done();
         }
 
-        quoteReply(at.text);
+        quoteReply(shownAt.text);
         done();
 
         if (!coarse) {
@@ -151,7 +167,7 @@ export function QuoteReplyButton() {
             return done();
         }
 
-        const text = at.text;
+        const text = shownAt.text;
         const { conversationId, sessions } = store.state;
         // Only a session of the list (never a subagent's conversation, nor PiP's own) is named: PiP can read it.
         const session = sessions.some((each) => each.id === conversationId)
@@ -166,29 +182,32 @@ export function QuoteReplyButton() {
     const keep = (event) => event.preventDefault();
 
     return html`<div
-        class="quote-reply-button"
+        class=${`quote-reply-button ${leaving ? "leaving" : ""}`}
         data-part="quote-reply-button"
-        style=${`top:${at.top}px;left:${at.left}px`}
+        data-placement=${shownAt.below ? "below" : "above"}
+        data-state=${leaving ? "closing" : undefined}
+        inert=${leaving}
+        style=${`top:${shownAt.top}px;left:${shownAt.left}px`}
         onPointerDown=${keep}
         onMouseDown=${keep}
     >
         ${
-            at.shown.reply &&
+            shownAt.shown.reply &&
             html`<button type="button" class="quote-reply-action" onClick=${reply}>
                 <${Icon} name="reply" size=${14} stroke=${2} />
                 <span>Reply</span>
             </button>`
         }
         ${
-            at.shown.pip &&
+            shownAt.shown.pip &&
             html`<button
                 type="button"
                 class="quote-reply-action quote-reply-pip"
-                aria-label="Ask PiP"
-                title="Ask PiP"
+                title="Ask PiP about this passage"
                 onClick=${askPip}
             >
                 <${Icon} name="pip" size=${16} />
+                <span>Ask PiP</span>
             </button>`
         }
     </div>`;

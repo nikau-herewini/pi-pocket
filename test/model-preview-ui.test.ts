@@ -212,13 +212,10 @@ test(
         await page.setViewport({ width: 1100, height: 800, scale: 1, mobile: false });
         await page.navigate(`${base}/login?token=${encodeURIComponent(app.config.ownerToken)}`);
         await page.navigate(`${base}/s/${session}`);
-        await wait(
-            `document.querySelector('[data-part="activity-summary"]') || ${actions}.length`,
-            "activity",
-        );
-        await page.evaluate(
-            `if (!${actions}.length) document.querySelector('[data-part="activity-summary"]').click()`,
-        );
+        const activity = `document.querySelector('[data-part="activity-head"]')`;
+
+        await wait(`${activity} || ${actions}.length`, "activity");
+        await page.evaluate(`if (!${actions}.length) ${activity}.click()`);
         await wait(`${actions}.length === 2`, "one action per tool result");
         assert.ok(
             await query(

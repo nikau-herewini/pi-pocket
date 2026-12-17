@@ -34,7 +34,7 @@ There are two kinds of hooks:
 - To stop the call, return `{ block: "the reason" }`. The model gets the reason as an error.
 - To let the call run, return `undefined`.
 
-The calls of codemode scripts also go through `beforeTool`.
+The calls of codemode scripts also go through `beforeTool`. One script makes at most 200 calls: call 201 is refused before any hook runs. Its calls ask for at most 20 approvals: past that, `host.approvals.request` rejects at once with no card, so the hook that asked blocks its call.
 
 ## Read a result
 
@@ -42,7 +42,7 @@ The calls of codemode scripts also go through `beforeTool`.
 
 ## Send Pi on
 
-`onYield(answer, api, context)` runs after Pi's last answer. To send Pi on with another message, return `{ continue: "the message" }`. Done when does this ([goals.ts](../../src/server/extensions/goals.ts)), and so does Loop ([loop.ts](../../src/server/extensions/loop.ts)), which sends the session's task again after each answer.
+`onYield(answer, api, context)` runs after Pi's last answer. To send Pi on with another message, return `{ kind: "continue", continue: "the message" }`. Done when does this ([goals.ts](../../src/server/extensions/goals.ts)).
 
 ## Restarts
 

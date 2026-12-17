@@ -1,54 +1,84 @@
 ---
-// The home page: the one page that is not a file in docs/. It only links into them.
 import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
-import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import { CardGrid, LinkCard } from "@astrojs/starlight/components";
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 ---
 
 <StarlightPage
     frontmatter={{
-        title: "Extend Pi Pocket",
-        description:
-            "Write extensions for Pi Pocket: tools, prompt sections, and hooks for Pi, and pages, buttons, and commands in the app.",
+        title: "Pi Pocket docs",
+        description: "Run Pi Pocket, connect chat services, write extensions and build themes.",
         template: "splash",
         hero: {
-            tagline: "Give Pi new tools, rules, and checks. Add pages, buttons, and commands to the app. Share what you make in the gallery. Documentation follows this rolling fork’s main branch.",
+            tagline: "Run Pi Pocket with Docker. Add tools for Pi, commands for people, and pages for the app. These docs follow the rolling main branch.",
             actions: [
                 {
-                    text: "Read the guide",
-                    link: `${base}/extensions/`,
+                    text: "Write your first extension",
+                    link: `${base}/extensions/first-extension/`,
                     icon: "right-arrow",
                 },
+                { text: "Extension API", link: `${base}/extensions/`, variant: "secondary" },
+                { text: "Feature tour", link: `${base}/features/`, variant: "minimal" },
             ],
         },
     }}
 >
+    <h2>Extension API</h2>
     <CardGrid>
-        <Card title="Pick the lightest change" icon="setting">
-            Instructions, AGENTS.md, and skills need no code. Write an extension only when they cannot
-            do the job.
-        </Card>
-        <Card title="Tools, sections, and hooks" icon="seti:typescript">
-            An extension is one TypeScript file in your extensions folder. Pi Pocket loads it again
-            when you save it.
-        </Card>
-        <Card title="Pages in the app" icon="laptop">
-            Add routes on the server, and a browser module with rail buttons, pages, sheets, and slash
-            commands.
-        </Card>
-        <Card title="Safe by design" icon="approve-check">
-            A drop-in starts off. Read the security model before you turn one on or share one.
-        </Card>
+        <LinkCard
+            title="host"
+            description="Start sessions, look up models and use server services."
+            href={`${base}/extensions/reference/host/`}
+        />
+        <LinkCard
+            title="web"
+            description="Register routes, slash commands and a browser module."
+            href={`${base}/extensions/reference/web/`}
+        />
+        <LinkCard
+            title="pocket"
+            description="Add pages, sheets and buttons in the browser."
+            href={`${base}/extensions/reference/pocket/`}
+        />
+        <LinkCard
+            title="Types for your editor"
+            description="Get pocket.d.ts and use it with TypeScript or JSDoc."
+            href={`${base}/extensions/reference/types/`}
+        />
     </CardGrid>
-    <LinkCard
-        title="Changes without code"
-        description="Instructions, AGENTS.md, skills, and prompt templates"
-        href={`${base}/customizing/`}
-    />
-    <LinkCard
-        title="Security"
-        description="What Pi Pocket protects, and what it does not"
-        href={`${base}/security/`}
-    />
+    <h2>Run and customize Pi Pocket</h2>
+    <CardGrid>
+        <LinkCard
+            title="Deploy with Docker"
+            description="Start the published image, configure access, and replace the container to update"
+            href={`${base}/docker/`}
+        />
+        <LinkCard
+            title="Engineering"
+            description="Explore the architecture, request path and durability rules"
+            href="/pi-pocket/engineering.html"
+        />
+        <LinkCard
+            title="Changes without code"
+            description="Instructions, AGENTS.md, skills and prompt templates"
+            href={`${base}/customizing/`}
+        />
+        <LinkCard
+            title="Relay connectors"
+            description="Connect Discord, Slack, Telegram or Matrix from your machine"
+            href={`${base}/extensions/relay/`}
+        />
+        <LinkCard
+            title="Themes"
+            description="Customize the app with a palette or your own CSS theme"
+            href={`${base}/extensions/themes/`}
+        />
+        <LinkCard
+            title="Security"
+            description="What Pi Pocket protects and why drop-ins require your trust"
+            href={`${base}/security/`}
+        />
+    </CardGrid>
+    <p><a href="/pi-pocket/">Back to Pi Pocket</a></p>
 </StarlightPage>

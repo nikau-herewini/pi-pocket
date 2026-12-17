@@ -1,6 +1,57 @@
 // Omarchy's themes as palettes: each theme's colors.toml, keys as Omarchy names them. Generated from
-// /usr/share/omarchy/themes; "Follow desktop" reads the theme in use from the server instead.
+// /usr/share/omarchy/themes; "Follow desktop" reads the theme in use from the server instead. The first two are
+// Pocket's own, not Omarchy's.
 export const THEMES = {
+    "pocket-neutral": {
+        name: "Pocket neutral",
+        colors: {
+            mode: "dark",
+            accent: "#7aa6e0",
+            selection: "#262d3a",
+            muted: "#8991a1",
+            background: "#14161b",
+            dark_background: "#0f1116",
+            darker_background: "#0a0b0f",
+            lighter_background: "#1e222a",
+            foreground: "#dce1ea",
+            dark_foreground: "#8991a1",
+            light_foreground: "#e8ecf4",
+            bright_foreground: "#f6f8fc",
+            red: "#ed7282",
+            yellow: "#e5b869",
+            orange: "#ff7a5c",
+            green: "#78c896",
+            cyan: "#6dc4c0",
+            blue: "#7aa6e0",
+            magenta: "#b896e8",
+            bright_yellow: "#e5b869",
+        },
+    },
+    "pocket-neutral-light": {
+        name: "Pocket neutral light",
+        colors: {
+            mode: "light",
+            accent: "#386ab0",
+            selection: "#dce4f2",
+            muted: "#5b6373",
+            background: "#f5f7fa",
+            dark_background: "#eceff4",
+            darker_background: "#e4e8ef",
+            lighter_background: "#ffffff",
+            foreground: "#1b2029",
+            dark_foreground: "#5b6373",
+            light_foreground: "#1b2029",
+            bright_foreground: "#10141c",
+            red: "#c84656",
+            yellow: "#9b6b18",
+            orange: "#cc5036",
+            green: "#357c51",
+            cyan: "#2b787a",
+            blue: "#386ab0",
+            magenta: "#7b54a8",
+            bright_yellow: "#9b6b18",
+        },
+    },
     catppuccin: {
         name: "Catppuccin",
         colors: {

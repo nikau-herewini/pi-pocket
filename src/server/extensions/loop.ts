@@ -52,7 +52,7 @@ export default function createLoop(host: PocketHost) {
                         return undefined;
                     }
 
-                    return { continue: `${LOOP_PREFIX}${loop.task}` };
+                    return { kind: "continue", continue: `${LOOP_PREFIX}${loop.task}` };
                 },
             }),
         ],

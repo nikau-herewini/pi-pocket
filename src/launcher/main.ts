@@ -33,6 +33,7 @@ import {
 } from "./access.ts";
 import { RUNNING_FILE, removeRunning, writeRunning } from "./desktop.ts";
 import { fail, parseArgs } from "./options.ts";
+import { createStopWatchdog } from "./stop-watchdog.ts";
 import { takeLock } from "../server/lock.ts";
 import { removeStaleServe, TailscaleServe } from "./serve.ts";
 import {
@@ -587,6 +588,7 @@ function startServer(first: boolean): void {
         options.cwd,
         "--data",
         options.data,
+        ...(options.worktreesDir === undefined ? [] : ["--worktrees", options.worktreesDir]),
     ];
 
     if (first && options.rotateToken) {
@@ -603,14 +605,36 @@ function startServer(first: boolean): void {
             PI_POCKET_LAUNCHER: "1",
             // The socket goes as `--socket` when it is used; `--desktop` drops the variable, so the server must too.
             PI_POCKET_SOCKET: undefined,
+            PI_POCKET_WORKTREES_DIR: undefined,
         },
+    });
+    const stopWatchdog = createStopWatchdog(() => {
+        if (child !== proc || !proc.kill("SIGKILL")) {
+            return false;
+        }
+
+        log(yellow("  The server did not finish exiting after closing: stopped it."));
+
+        return true;
     });
 
     child = proc;
     pipeLines(proc.stdout, (line) => log(line));
     pipeLines(proc.stderr, (line) => log(line));
-    proc.on("message", (message: { type?: string; loginPath?: string }) => {
-        if (message?.type !== "ready" || child !== proc) {
+    proc.on("message", (message: { type?: string; loginPath?: string; code?: number }) => {
+        if (child !== proc) {
+            return;
+        }
+
+        if (message?.type === "stopping") {
+            if (typeof message.code === "number" && Number.isInteger(message.code)) {
+                stopWatchdog.noteStopping(message.code);
+            }
+
+            return;
+        }
+
+        if (message?.type !== "ready") {
             return;
         }
 
@@ -635,7 +659,9 @@ function startServer(first: boolean): void {
         }
     });
 
-    const exited = (code: number | null, signal: NodeJS.Signals | null) => {
+    const exited = (rawCode: number | null, rawSignal: NodeJS.Signals | null) => {
+        const { code, signal } = stopWatchdog.resolveExit(rawCode, rawSignal);
+
         if (child !== proc) {
             return;
         }

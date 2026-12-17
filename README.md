@@ -11,24 +11,22 @@ Deploy with Docker on your own machine. Use it from your phone or any browser. N
 [![Docker runtime](https://img.shields.io/badge/runtime-Docker-2496ed?logo=docker&logoColor=white)](docs/docker.md)
 [![MIT license](https://img.shields.io/badge/license-MIT-ff9e64)](LICENSE)
 
-[Website](https://nikau-herewini.github.io/pi-pocket/) · [Quick start](#quick-start) · [Feature tour](docs/features.md) · [Docs](https://nikau-herewini.github.io/pi-pocket/docs/)
+[Quick start](#quick-start) · [Highlights](#highlights) · [Feature tour](docs/features.md) · [Website](https://nikau-herewini.github.io/pi-pocket/) · [Docs](https://nikau-herewini.github.io/pi-pocket/docs/)
 
-[Quick start](#quick-start) · [Highlights](#highlights) · [Feature tour](docs/features.md) · [Website](https://tannermidd.github.io/pi-pocket/) · [Docs](https://tannermidd.github.io/pi-pocket/docs/)
-
-<img src="https://tannermidd.github.io/pi-pocket/shots/desktop.webp" alt="Desktop: review a test diff while another session waits for approval to push." width="74%"> <img src="https://tannermidd.github.io/pi-pocket/shots/pip-phone.webp" alt="Phone: check in on other sessions with PiP." width="21%">
+<img src="site/shots/desktop.webp" alt="Desktop: review a test diff while another session waits for approval to push." width="74%"> <img src="site/shots/pip-phone.webp" alt="Phone: check in on other sessions with PiP." width="21%">
 
 </div>
 
 ## Highlights
 
-- **Durable.** Every model call, tool call, and subagent is stored as it happens. Restart the server mid-run, and the work continues.
-- **Multiplayer.** Share a live session with presence, a side chat Pi does not see, invites, and roles.
+- **Durable work.** Restart the server mid-run and [Pi Durable](https://earendil.com/posts/pi-durable/) picks up where it left off from one SQLite file. Schedule checks with `/schedule`, loop until a command passes with `/until`, watch pull requests with `/watch`, or run background jobs you can inspect and resume.
+- **Agents and Priority.** Hand focused tasks to subagents, or use **Agent Teams** to start linked child sessions that report back. Linked sessions start collapsed in the sidebar and expand inline with connectors. **Priority** groups sessions by what needs you (`Needs you`, `Ready to read`, `Working`, `Quiet`), and **PiP** follows runs for you.
+- **Local classification with Pulse Nano.** Install Pulse Nano from **Menu → Providers** (~123 MB ONNX model on CPU, no cloud API calls), or pick a cloud model instead. It handles memory suggestions, stuck-loop checks, run outcome labels, relay screening, and PiP session search. View verdicts in **Classifier Hub**.
+- **Relay.** Connect Discord, Slack, Telegram, or Matrix to a Pi session from your machine, with no public server. Optional **Relay triage** screens messages from unknown senders and holds replies that contain secrets. [Relay setup](docs/extensions/relay.md).
+- **Memory.** Save short lessons for a project, a session, PiP, or everywhere. Pi proposes lessons when asked or when you state a standing rule; nothing takes effect until the owner approves it.
+- **Multiplayer.** Invite teammates to watch or steer. See who is in the session, take turns driving, queue follow-ups, quote replies, or talk in a side chat Pi does not see.
+- **Browser, artifacts, and themes.** Watch Pi test a page in Chromium or open versioned HTML, Markdown, and SVG artifacts beside the chat. Fork any reply into a git worktree. Pick from **Pocket**, **Lantern**, any Omarchy palette, or your own CSS theme.
 - **Made for phones.** Push notifications, dictation, sharing into Pi from other apps, and a home-screen app.
-- **PiP.** An assistant that starts, follows, and reports on your other sessions, and watches GitHub for you.
-- **Your models.** Pi's own providers, sign-ins, skills, and prompt templates, with the model chosen per session.
-- **Extensible.** Add mounted extensions and themes without rebuilding the image. Source editing is available for development and testing.
-
-**In the [0.31 beta](https://github.com/TannerMidd/pi-pocket/releases/tag/v0.31.0-beta.4): optional classification.** Relay triage can screen messages from unmarked senders and replies to them. Run outcomes can label a subagent’s or linked session’s report without replacing its answer. Both send text to the classifier provider you choose; with no classifier selected, neither makes a call. Jev Hub shows classifier activity. These features aren’t in the stable install below.
 
 ## Fork maintenance
 
@@ -70,8 +68,6 @@ Configure container access in `.env`; the interactive launcher menu is not avail
 - **Local network:** Use `PI_POCKET_ACCESS=lan` and publish port 8787 on the host's network address. This uses plain HTTP.
 - **Cloudflare:** Use `PI_POCKET_ACCESS=cloudflare` for a public HTTPS quick tunnel. The image includes `cloudflared`.
 - **Tailscale:** Run Tailscale on the host and route it to the container's published port. The container does not normally have a tailnet address. Point `tailscale serve` at the published port for HTTPS at the tailnet name.
-
-The launcher also offers a `tailscale-serve` access mode, which is for a native source checkout only: the container has no `tailscale` command. It serves HTTPS at the machine's tailnet name from port 443, and it needs the `tailscale` command on `PATH`, signed in, with MagicDNS and HTTPS certificates enabled in the tailnet, and, when the launcher does not run as root, that user as tailscaled's operator (`sudo tailscale set --operator=$USER`). A server restart keeps the address. When the launcher quits it takes down the mount it made; one it found already in place is left where it is. Without the command the launcher says so and stops, when nobody is there to pick another mode. `--host` cannot be combined with it: serve always listens on `127.0.0.1` and lets tailscaled reach it.
 
 Push notifications and dictation need HTTPS. `PI_POCKET_BROWSER` and `PI_POCKET_BROWSER_ARGS` pick the built-in browser and its flags when Chromium or Chrome is not found by itself. `PI_POCKET_PROMPT_DATE=1` puts today's date in Pi's system prompt; it is left out by default, so the prompt cache does not start over when the date changes. `PI_POCKET_SESSION_CACHE=off` turns off the browser's copy of the sessions it opens on the device (IndexedDB), so that they are kept in each tab's memory only; it is on by default. `PI_POCKET_CACHE_KEEPER=off` turns off the prompt cache keeper, which keeps a model's prompt cache warm while a run waits on a tool call ([features](docs/features.md)). `PI_POCKET_KEEPALIVE_SECONDS` (default `5`, from `1` to `3600`) is how long the server keeps an idle connection open for its next request; behind a reverse proxy of your own, keep it above the proxy's idle timeout, or the proxy can answer with a 502.
 

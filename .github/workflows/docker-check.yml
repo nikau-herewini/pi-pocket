@@ -12,6 +12,30 @@ concurrency:
     cancel-in-progress: true
 
 jobs:
+    integration-tests:
+        # The mirror workflow validates its own tentative merge. An integration branch
+        # carries conflict resolutions and needs to validate that different tree.
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'integrate/')
+        runs-on: ubuntu-latest
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+              with:
+                  node-version: 24
+            - name: Install browser test prerequisites
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y fontconfig
+                  google-chrome --version
+                  echo "PI_POCKET_BROWSER=$(command -v google-chrome)" >> "$GITHUB_ENV"
+            - run: npm ci
+            - run: npm run check
+            - run: npm run lint
+            - run: npm test
+
     smoke:
         runs-on: ubuntu-latest
         timeout-minutes: 30

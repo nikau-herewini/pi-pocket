@@ -5,7 +5,7 @@
 // each in Pi's models.json, and its key in Pi's sign-ins.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api, attempt, notify, store } from "../store.js";
-import { formatTokens, html, Icon, MODEL_SEARCH_AT } from "../ui.js";
+import { Collapse, formatTokens, html, Icon, MODEL_SEARCH_AT } from "../ui.js";
 
 /** Pi's thinking levels, in order, with their names in the app. */
 const LEVELS = [
@@ -56,6 +56,7 @@ function tierSummary(thinking) {
 function ThinkingLevels({ id, thinking, onChange }) {
     const used = new Set((thinking ?? []).map((tier) => tier.level));
     const next = nextLevel(thinking ?? []);
+    const tiersBad = !tiersReady(thinking);
     const set = (index, patch) =>
         onChange(order(thinking.map((tier, at) => (at === index ? { ...tier, ...patch } : tier))));
 
@@ -70,10 +71,7 @@ function ThinkingLevels({ id, thinking, onChange }) {
         </label>
         ${
             thinking !== null &&
-            html`<p class="muted small">
-                    Each level in the model menu, and the value it sends the endpoint as its
-                    reasoning effort.
-                </p>
+            html`<p class="muted small">Menu level → reasoning_effort value sent to endpoint.</p>
                 <div class="model-tiers">
                     ${thinking.map(
                         (tier, index) => html`<div class="model-tier" key=${tier.level}>
@@ -96,7 +94,7 @@ function ThinkingLevels({ id, thinking, onChange }) {
                                 value=${tier.value}
                                 maxlength="64"
                                 autocomplete="off"
-                                placeholder=${tier.level === "off" ? "Nothing" : tier.level}
+                                placeholder=${tier.level === "off" ? "Nothing" : `e.g. ${tier.level}`}
                                 onInput=${(event) => set(index, { value: event.currentTarget.value })}
                             />
                             <button
@@ -128,10 +126,18 @@ function ThinkingLevels({ id, thinking, onChange }) {
                     <button class="button small ghost" onClick=${() => onChange(DEFAULT_TIERS)}>
                         Defaults
                     </button>
-                </div>`
+                </div>
+                <${Note}
+                    warn
+                    text=${tiersBad ? "Each level except Off needs a value to send." : ""}
+                />`
         }
     </div>`;
 }
+
+const Note = ({ text, warn = false }) =>
+    text &&
+    html`<p class=${warn ? "warn small" : "muted small"} role=${warn ? "alert" : null}>${text}</p>`;
 
 /** A model's tiers are ready to save: each level but off sends something. */
 const tiersReady = (thinking) =>
@@ -186,8 +192,7 @@ const priceFrom = (cost) =>
               PRICES.map(([part]) => [part, cost[part].trim() === "" ? 0 : amountFrom(cost[part])]),
           );
 
-/** What is wrong with a model's context window, maximum output, or price; empty when nothing is. */
-function limitsProblem({ contextWindow, maxTokens, cost }) {
+function tokensProblem({ contextWindow, maxTokens }) {
     if (Number.isNaN(tokensFrom(contextWindow))) {
         return "The context window is a whole number of tokens.";
     }
@@ -196,6 +201,12 @@ function limitsProblem({ contextWindow, maxTokens, cost }) {
         return "The maximum output is a whole number of tokens.";
     }
 
+    return "";
+}
+
+const limitsProblem = (limits) => tokensProblem(limits) || priceProblem(limits.cost);
+
+function priceProblem(cost) {
     const price = priceFrom(cost);
 
     if (price === null) {
@@ -235,7 +246,6 @@ function limitsSummary(limits) {
  * field is Pi's default; an empty price is no price, so the model costs nothing.
  */
 function ModelLimits({ id, limits, onChange }) {
-    const problem = limitsProblem(limits);
     const tokens = (field, label, fallback) => html`<label class="field">
         <span class="label">${label}</span>
         <input
@@ -254,10 +264,9 @@ function ModelLimits({ id, limits, onChange }) {
             ${tokens("maxTokens", "Max output", "16384")}
         </div>
         <p class="muted small">
-            In tokens. Empty uses Pi's default (128k and 16k). The context meter and compaction go by
-            the context window. Each request asks for up to the max output, so keep it at or below
-            what the endpoint allows.
+            In tokens (empty = 128k / 16k default). Keep max output within what the endpoint allows.
         </p>
+        <${Note} warn text=${tokensProblem(limits)} />
         <span class="label">Price in dollars per million tokens</span>
         <div class="model-limits-grid">
             ${PRICES.map(
@@ -277,11 +286,8 @@ function ModelLimits({ id, limits, onChange }) {
                 </label>`,
             )}
         </div>
-        <p class="muted small">
-            Pi counts what each message costs, and spend limits use it. Empty: the model costs
-            nothing.
-        </p>
-        ${problem && html`<p class="warn small" role="alert">${problem}</p>`}
+        <p class="muted small">Used for message cost and spend limits. Empty = $0.</p>
+        <${Note} warn text=${priceProblem(limits.cost)} />
     </div>`;
 }
 
@@ -322,14 +328,17 @@ export function EndpointForm({ editing, onDone, onCancel }) {
     const [query, setQuery] = useState("");
     const [busy, setBusy] = useState("");
     const [problem, setProblem] = useState("");
+    const [findProblem, setFindProblem] = useState("");
     const first = useRef(null);
 
-    // The form opens under its row: the name is the first thing to fill in.
+    // Leave room for the keyboard on touch screens, even when a long endpoint wraps in its row.
     useLayoutEffect(() => {
+        const anchor = matchMedia("(pointer: coarse)").matches
+            ? ".custom-endpoint-form"
+            : ".provider-item";
+
         first.current?.focus({ preventScroll: true });
-        first.current
-            ?.closest(".provider-item")
-            ?.scrollIntoView({ block: "start", behavior: "smooth" });
+        first.current?.closest(anchor)?.scrollIntoView({ block: "start", behavior: "smooth" });
     }, []);
 
     // A new model starts with no images, no thinking, no price, and Pi's default output; its
@@ -352,7 +361,7 @@ export function EndpointForm({ editing, onDone, onCancel }) {
 
     const discover = async () => {
         setBusy("discover");
-        setProblem("");
+        setFindProblem("");
 
         try {
             const answer = await api("custom-providers/discover", {
@@ -365,20 +374,24 @@ export function EndpointForm({ editing, onDone, onCancel }) {
             setListed(answer.models);
 
             if (answer.models.length === 0) {
-                setProblem("The endpoint lists no models. Add model IDs by hand.");
+                setFindProblem("The endpoint lists no models. Add model IDs by hand.");
             }
         } catch (error) {
-            setProblem(error.message ?? String(error));
+            setFindProblem(error.message ?? String(error));
         } finally {
             setBusy("");
         }
     };
 
     const addTyped = () => {
-        const ids = typed
-            .split(/[\s,]+/)
-            .map((each) => each.trim())
-            .filter(Boolean);
+        const ids = [
+            ...new Set(
+                typed
+                    .split(/[\s,]+/)
+                    .map((each) => each.trim())
+                    .filter(Boolean),
+            ),
+        ];
 
         if (ids.length > 0) {
             setChosen((was) => [...was, ...ids.filter((id) => !was.includes(id))]);
@@ -448,6 +461,18 @@ export function EndpointForm({ editing, onDone, onCancel }) {
     return html`<section
         class="auth-inline custom-endpoint-form"
         aria-label=${editing ? `Edit ${editing.name}` : "Add an OpenAI-compatible endpoint"}
+        onKeyDown=${(event) => {
+            if (
+                event.key === "Escape" &&
+                !event.isComposing &&
+                event.keyCode !== 229 &&
+                !event.defaultPrevented
+            ) {
+                event.preventDefault();
+                event.stopPropagation();
+                onCancel();
+            }
+        }}
     >
         <div class="auth-inline-head">
             <strong>${editing ? `Edit ${editing.name}` : "OpenAI-compatible endpoint"}</strong>
@@ -510,6 +535,7 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                         ${findLabel}
                     </button>
                 </div>
+                <${Note} warn text=${findProblem} />
                 ${
                     rows.length > MODEL_SEARCH_AT &&
                     html`<label class="search">
@@ -535,6 +561,7 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                             const { images, thinking } = model;
                             const thinkingPanel = `thinking ${id}`;
                             const limitsPanel = `limits ${id}`;
+                            const tiersBad = !tiersReady(thinking);
                             const limitsBad = limitsProblem(model) !== "";
 
                             return html`<div
@@ -566,7 +593,7 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                                                 Images
                                             </label>
                                             <button
-                                                class=${`button small model-thinking-button ${thinking === null ? "" : "on"}`}
+                                                class=${`button small model-thinking-button ${tiersBad ? "bad" : thinking === null ? "" : "on"}`}
                                                 aria-expanded=${open === thinkingPanel ? "true" : "false"}
                                                 onClick=${() => toggleOpen(thinkingPanel)}
                                             >
@@ -590,27 +617,23 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                                         </div>`
                                     }
                                 </div>
-                                ${
-                                    on &&
-                                    open === thinkingPanel &&
-                                    html`<${ThinkingLevels}
+                                <${Collapse} open=${on && open === thinkingPanel} ms=${150}>
+                                    ${() => html`<${ThinkingLevels}
                                         id=${id}
                                         thinking=${thinking}
                                         onChange=${(next) => setCap(id, { thinking: next })}
-                                    />`
-                                }
-                                ${
-                                    on &&
-                                    open === limitsPanel &&
-                                    html`<${ModelLimits}
+                                    />`}
+                                <//>
+                                <${Collapse} open=${on && open === limitsPanel} ms=${150}>
+                                    ${() => html`<${ModelLimits}
                                         id=${id}
                                         limits=${model}
                                         onChange=${(patch) => setCap(id, patch)}
-                                    />`
-                                }
+                                    />`}
+                                <//>
                             </div>`;
                         })}
-                        ${matching.length === 0 && html`<p class="muted small">No model matches.</p>`}
+                        <${Note} text=${matching.length === 0 ? "No model matches." : ""} />
                     </div>`
                 }
                 <div class="row">
@@ -631,13 +654,13 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                     </button>
                 </div>
             </div>
-            ${problem && html`<p class="warn small" role="alert">${problem}</p>`}
             <div class="row custom-endpoint-buttons">
                 <button class="button ghost" onClick=${onCancel}>Cancel</button>
                 <button class="button primary" disabled=${!ready} onClick=${save}>
                     ${busy === "save" ? "Saving…" : "Save"}
                 </button>
             </div>
+            <${Note} warn text=${problem} />
         </div>
     </section>`;
 }

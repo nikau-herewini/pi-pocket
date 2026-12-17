@@ -93,12 +93,17 @@ test(
             await run(
                 `const {openSheet} = await import("/store.js"); openSheet({type:"extensions",tab:"installed"}); return "null";`,
             );
-            const row = '[aria-controls="ext-more-settings-sheet-ts"]';
+            const row = '.library-row[data-file="settings-sheet.ts"]';
 
             await until(() => has(row), "the named module row");
             await settle();
             await page.click({ selector: row });
-            await until(() => has(".ext-row-more .button:not(:disabled)"), "module controls");
+            await until(
+                async () =>
+                    (await has('[data-part="ext-open-settings"]:not(:disabled)')) &&
+                    (await has(".ext-settings")),
+                "module controls",
+            );
             assert.equal(
                 await run(
                     `return JSON.stringify(document.querySelector(".ext-settings").closest("details").open);`,
@@ -112,7 +117,7 @@ test(
             );
             await settle();
             await run(
-                `const button = [...document.querySelectorAll(".ext-row-more button")].find(b => b.textContent.trim() === "Open settings"); button.click(); return "null";`,
+                `const button = document.querySelector('[data-part="ext-open-settings"]'); button.click(); return "null";`,
             );
             await until(() => has('input[name="apiKey"]'), "custom settings sheet");
             assert.equal(
@@ -164,7 +169,7 @@ test(
             );
             assert.equal(app.config.extensionSettings("settings-sheet").apiKey, undefined);
             await page.click({ selector: ".sheet-back" });
-            await until(() => has(row), "Back to Extensions");
+            await until(() => has(".ext-inspector"), "Back to the extension inspector");
             await settle();
         }
 
@@ -198,7 +203,7 @@ test(
             await run(
                 `const {openSheet} = await import("/store.js"); openSheet({type:"extensions",tab:"installed"}); return "null";`,
             );
-            const row = '[aria-controls="ext-more-settings-sheet-ts"]';
+            const row = '.library-row[data-file="settings-sheet.ts"]';
 
             await until(() => has(row), "module row");
             await settle();

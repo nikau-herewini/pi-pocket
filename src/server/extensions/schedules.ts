@@ -21,7 +21,6 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "perSession",
             label: "Schedules per session",
-            description: "How many scheduled messages one session can have at once.",
             type: "number",
             default: defaults.perSession,
             min: 1,
@@ -30,7 +29,6 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "chars",
             label: "Longest message (characters)",
-            description: "The longest text a scheduled message can have.",
             type: "number",
             default: defaults.chars,
             min: 100,
@@ -39,8 +37,7 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "repeatMinutes",
             label: "Shortest repeat (minutes)",
-            description:
-                "The least time between two sendings of a repeat, such as every 10m. A short repeat can cost money: each sending is a model call.",
+            description: "Each repeat triggers a model call and counts toward spend.",
             type: "number",
             default: defaults.repeatMinutes,
             min: 1,
@@ -49,7 +46,6 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "aheadDays",
             label: "Furthest ahead (days)",
-            description: "How far ahead a message can be set with “in …”, such as in 30d.",
             type: "number",
             default: defaults.aheadDays,
             min: 1,
@@ -113,7 +109,7 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         // Safe to run again: an add finds the schedule this very call made, list only reads, and a cancel of a schedule
         // that is gone changes nothing.
         replay: "safe",
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
             const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
             const line = (item: Schedule) =>
                 `${item.id}: ${item.paused !== undefined ? `paused by a person (only they or another person can resume it) · ${item.every === undefined ? "once" : describeRepeat(item.every)}` : item.every === undefined ? describeMoment(item.next, item.zone) : `${describeRepeat(item.every)}, next ${describeMoment(item.next, item.zone)}`}${item.compactBefore === true ? ", compacts first" : ""}${(item.skipped ?? 0) > 0 ? `, skipped ${String(item.skipped)}× (last ${describeMoment(item.skippedAt ?? item.next, item.zone)}): its last message still waits in the queue` : ""} · ${item.text}`;
@@ -151,7 +147,10 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
                 ...(requestedBy === undefined ? {} : { requestedBy }),
                 ...(args.compact_before === true ? { compactBefore: true } : {}),
             };
-            const make = () => host.schedules.add(api.conversationId, request);
+
+            // A stopped call saves no schedule: checked now, and again by the commit, which takes the call's context.
+            context.abortSignal?.throwIfAborted();
+            const make = () => host.schedules.add(api.conversationId, request, context);
             // PiP's own schedules count toward its hourly actions. A server started before PiP counted them has no
             // countSchedule: it schedules as before until its restart.
             const pip = host.pip as Partial<Pick<Pip, "countSchedule">>;
@@ -168,6 +167,31 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         name: SCHEDULES_EXTENSION,
         tasks: [host.schedules.task],
         tools: [schedule],
-        sections: [section("schedules", () => GUIDE)],
+        sections: [
+            section("schedules", async ({ agent, conversationId, shown }) => {
+                if (
+                    shown.schedules !== undefined ||
+                    agent.tools.some((tool) => tool.name === "schedule") ||
+                    agent.callable.some(
+                        (tool) =>
+                            tool.name === "schedule" && tool.callers?.includes("model") === false,
+                    )
+                ) {
+                    return GUIDE;
+                }
+
+                const relevant = (
+                    host.schedules as { relevant?: (id: typeof conversationId) => Promise<boolean> }
+                ).relevant;
+
+                if (typeof relevant === "function") {
+                    return (await relevant.call(host.schedules, conversationId))
+                        ? GUIDE
+                        : undefined;
+                }
+
+                return (await host.schedules.list(conversationId)).length > 0 ? GUIDE : undefined;
+            }),
+        ],
     });
 }

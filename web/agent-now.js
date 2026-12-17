@@ -2,6 +2,7 @@
 // subagents bar and the peek tiles both say it, for a row each.
 import { describeCall } from "./calls.js";
 import { store } from "./store.js";
+import { shortModelName } from "./ui.js";
 
 /** What a working subagent does this moment: its peek's waiting call, running call, or words. */
 export function nowDoing(agent, peek = store.state.peeks?.[agent.conversationId]) {
@@ -35,3 +36,22 @@ export function nowDoing(agent, peek = store.state.peeks?.[agent.conversationId]
     // Before its peek arrives, nothing is known but that it works.
     return peek === undefined ? "Working…" : "Thinking…";
 }
+
+/** The model a subagent runs on, and its thinking level but "off", in words: "↗ gpt-6.1-sol · max". */
+export function modelText(agent, { thinking = true } = {}) {
+    const model = agent.runsOn;
+
+    if (!model) {
+        return "";
+    }
+
+    const level = thinking && model.thinking !== "off" ? model.thinking : undefined;
+
+    return `${model.other ? "↗ " : ""}${shortModelName(model.name)}${level ? ` · ${level}` : ""}`;
+}
+
+// `MAX_STEP` in `linked-sessions.ts`: the server cuts a longer step.
+const MAX_STEP = 80;
+
+export const stepText = (text) =>
+    Array.from(text).length >= MAX_STEP && !/[.!?…]$/.test(text) ? `${text}…` : text;
