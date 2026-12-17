@@ -41,9 +41,10 @@ function docs(dataDir: string): string {
     const code = resolve(APP_ROOT);
     const folder = join(code, "docs");
 
-    return `Pi Pocket's docs, only for questions about Pi Pocket itself (how it works, changing how you behave in it, extending it, changing its code): start at ${join(folder, "index.md")}, an index (follow only the links your task needs), and read a doc completely before changing anything.
-- Code: ${code}. Docker is the only deployment runtime. Make permanent source changes in a development checkout of https://github.com/nikau-herewini/pi-pocket, then test and build a new image. Edits inside the running image disappear when the container is recreated. Data: ${dataDir}; change it through the app, never by editing its files, except extensions/ (drop-ins) and themes/.
-- Pi's own docs (skills, prompt templates, models, providers, settings): ${getDocsPath()}`;
+    return `For Pi Pocket itself, start at ${join(folder, "index.md")}. Follow only relevant links and read each guide fully before making changes.
+- Code: ${code}. For permanent changes, use a checkout of https://github.com/nikau-herewini/pi-pocket, test, and build a new Docker image. Docker is the only supported runtime; container edits do not persist.
+- Data: ${dataDir}. Change it through the app, except extensions/ and themes/.
+- Pi docs (skills, templates, models, providers, settings): ${getDocsPath()}`;
 }
 
 /** Pi's own format (XML, a location per skill) costs about 150 characters more for each skill. */

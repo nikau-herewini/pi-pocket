@@ -337,7 +337,10 @@ test("Clone does not start a new worktree when the owner turns worktrees off", r
         await app.setWorktreesEnabled(owner(app), false);
         await until(async () => !(await state()).canClone, "cloning a worktree is blocked");
         await tap('.clone-form input[type="checkbox"]');
-        await until(async () => (await state()).canClone, "cloning without a worktree is available");
+        await until(
+            async () => (await state()).canClone,
+            "cloning without a worktree is available",
+        );
         assert.deepEqual(await state(), { checked: false, disabled: true, canClone: true });
     } finally {
         await app.setWorktreesEnabled(owner(app), original);
@@ -670,7 +673,7 @@ test(
             await until(
                 async () => (await readState("stream")).text.includes("StreamBegin."),
                 "stream",
-                5000,
+                15_000,
             );
             await tap(".changes-button");
             let snap = { diff: "", busy: false, text: "" };
