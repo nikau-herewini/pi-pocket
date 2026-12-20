@@ -1354,15 +1354,6 @@ function pocketFor(record) {
 
             return (async () => api(`extension-settings/${encodeURIComponent(record.module)}`))();
         },
-        /** Save only this module's settings through core's owner-only, validated, secret-safe endpoint. */
-        saveSettings(patch) {
-            tick(record);
-
-            return (async () =>
-                api(`extension-settings/${encodeURIComponent(record.module)}`, patch, {
-                    method: "PUT",
-                }))();
-        },
         /** Hear when the owner changes the module's settings; returns how to stop. */
         onSettings(run) {
             tick(record);
