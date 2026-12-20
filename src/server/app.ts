@@ -120,6 +120,7 @@ import {
 } from "./local-classifier.ts";
 import { takeLock } from "./lock.ts";
 import { Memory } from "./memory.ts";
+import type { AgentTeams } from "./extensions/agent-teams.ts";
 import type { RunOutcomes } from "./extensions/run-outcomes.ts";
 import { modelList } from "./models.ts";
 import { pocketPackage, pocketVersion } from "./versions.ts";
@@ -677,7 +678,7 @@ export class PocketApp {
     #resumed = false;
     #moveUpTimer: NodeJS.Timeout | undefined;
     readonly #pendingMoveUp = new Map<ConversationId, number>();
-    /** The extensions installed now: every conversation runs with them, except PiP's own, which PiP alone selects. */
+    /** Installed extensions. The harness selects the defaults; PiP keeps its own explicit list. */
     #registry: Registry | undefined;
     #unsubscribeCommits: (() => void) | undefined;
     #unsetComponents: (() => void) | undefined;
@@ -1022,6 +1023,9 @@ export class PocketApp {
         this.#websTimer = setTimeout(() => {
             const changed = [...this.#websFor];
             const all = this.#websAll;
+
+            // Agent Teams can add or remove the strict lead indicator.
+            this.#scheduleSessions();
 
             this.#websTimer = undefined;
             this.#websFor.clear();
@@ -1982,7 +1986,7 @@ export class PocketApp {
             }
         };
 
-        const registry = () => this.#registry;
+        const app = this;
         const stream = () => this.streamSettings();
 
         const knownModels = (): readonly ReserveModel[] => {
@@ -2018,13 +2022,21 @@ export class PocketApp {
         return {
             // A phase can wait for hours without changing state; repeated process kills must not park it.
             restartLimit: Infinity,
-            // Every installed extension, in install order, but PiP's: its tools and prompt are for its conversation only,
-            // which selects it by name (`pip.ts`).
+            // PiP selects its own list by name. Change the defaults, not stored agent state, so existing sessions
+            // follow the switch and turn back without losing their settings. Keep the checks on bash in either mode.
             get extensions() {
-                return registry()
-                    ?.snapshot()
-                    .installed()
-                    .filter((extension) => extension.name !== PIP_EXTENSION);
+                const installed = app.#registry?.snapshot().installed();
+
+                return app.freehand
+                    ? installed?.filter(({ name }) =>
+                          [
+                              "pocket-core",
+                              "pocket-freehand",
+                              "pocket-plan",
+                              "pocket-guard",
+                          ].includes(name),
+                      )
+                    : installed?.filter(({ name }) => name !== PIP_EXTENSION);
             },
             get stream() {
                 return stream();
@@ -4001,6 +4013,9 @@ export class PocketApp {
         const subagents = this.#subagentsBySession();
         const asks = this.#oldestAsks();
         const spentBySession = this.spend.spentBySession();
+        const teams = this.freehand
+            ? undefined
+            : (this.webs.serviceOf("agent-teams") as AgentTeams | undefined);
         // The sessions in a wait for a provider's limit, their subagents' included: when the next request goes out.
         const limited = new Map<string, number>();
 
@@ -4076,6 +4091,7 @@ export class PocketApp {
                     id: Number(id),
                     ...shown,
                     ...linkage,
+                    ...(teams?.strictDelegation(Number(id)) ? { strictDelegation: true } : {}),
                     ...(step === undefined ? {} : { step }),
                     busy,
                     waiting: waiting.has(id) || card !== undefined,
@@ -4842,6 +4858,11 @@ export class PocketApp {
     }
 
     // ─── Extensions and owner settings (`app/owner-settings.ts`) ─────────────
+
+    /** Only a successfully installed module changes the harness. */
+    get freehand(): boolean {
+        return this.#registry?.snapshot().extension("pocket-freehand") !== undefined;
+    }
 
     /** Whether Lancet Guard's module is on here; Pi's own setting may still turn the guard off. */
     guardOn(): boolean {
