@@ -18,7 +18,6 @@ import {
 } from "../store.js";
 import { BASE_LOOK, chooseLook, prefs, setPrefs } from "../theme.js";
 import { formatBytes, html, Icon, Loader, Sheet, timeAgo, usePresence } from "../ui.js";
-import { DeclaredModuleSettings } from "./extension-inspector.js";
 import {
     ACCESS_WORDS,
     declared,
@@ -606,7 +605,6 @@ export function GalleryEntrySheet({
             </div>`
         }
         ${why && html`<div class=${`ext-why ${why.kind} small`}>${why.text}</div>`}
-        ${!management && !revoked && html`<${DeclaredModuleSettings} module=${module} onChanged=${load} />`}
         <div class="ext-actions">
             ${
                 !installed

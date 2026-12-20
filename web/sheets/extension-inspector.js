@@ -4,14 +4,12 @@ import {
     leaveSafeMode,
     moduleEntryPoints,
     moduleSettingsSheet,
-    moduleSheetReady,
-    openModuleSheet,
     safeMode,
 } from "../extension-ui.js";
 import { useBack } from "../back.js";
 import { api, attempt, openSheet, store } from "../store.js";
 import { Collapse, focusLost, html, Icon, Loader, shortPath, Switch } from "../ui.js";
-import { ACCESS_WORDS, galleryAvailable } from "./gallery-data.js";
+import { ACCESS_WORDS, galleryAvailable } from "./gallery.js";
 import { iconOf, stateOf, summaryOf } from "./extension-library-model.js";
 
 /** What Lancet Guard does here, given the module's switch and Pi's own setting. */
@@ -348,36 +346,6 @@ function ModuleSettings({ module, onChanged }) {
             </button>
             <span class="small muted" role="status">${saved ? "Saved." : ""}</span>
         </div>
-    </div>`;
-}
-
-/** A server-declared sheet keeps the generic form available, even in safe mode. */
-export function DeclaredModuleSettings({ module, onChanged }) {
-    const id = module?.web?.settingsSheet;
-
-    if (!id || !module.enabled || !module.web.settings || store.state.me?.role !== "owner") {
-        return null;
-    }
-
-    const name = module.file.replace(/\.ts$/, "");
-    const ready = moduleSheetReady(name, id);
-
-    return html`<div>
-        <button
-            type="button"
-            class="button wide"
-            data-part="ext-open-settings"
-            disabled=${!ready}
-            onClick=${() => openModuleSheet(name, id)}
-        >
-            <span>Open settings</span>
-            <${Icon} name="chevron" size=${16} />
-        </button>
-        <details class="ext-inspector-details" open=${!ready}>
-            <summary>Basic settings</summary>
-            ${!ready && html`<p class="muted small">The custom settings sheet is unavailable in this tab. Use the basic form below.</p>`}
-            <${ModuleSettings} module=${name} onChanged=${onChanged} />
-        </details>
     </div>`;
 }
 
@@ -725,10 +693,8 @@ function Inspector({ module, data, onChanged, installed, galleryManaged = false 
             ${
                 owner &&
                 module.web?.settings &&
-                (module.web.settingsSheet
-                    ? html`<${DeclaredModuleSettings} module=${module} onChanged=${onChanged} />`
-                    : customSettings !== null
-                      ? html`<button
+                (customSettings !== null
+                    ? html`<button
                           type="button"
                           class="button wide"
                           data-part="ext-open-settings"
@@ -737,7 +703,7 @@ function Inspector({ module, data, onChanged, installed, galleryManaged = false 
                           <span>Open ${customSettings.title}</span>
                           <${Icon} name="chevron" size=${16} />
                       </button>`
-                      : html`<${ModuleSettings} module=${slug} onChanged=${onChanged} />`)
+                    : html`<${ModuleSettings} module=${slug} onChanged=${onChanged} />`)
             }
         </details>`
         }
