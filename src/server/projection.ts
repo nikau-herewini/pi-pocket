@@ -29,6 +29,7 @@ import {
 } from "./entry-presentation.ts";
 import type { WaitView } from "./limit-gate.ts";
 import type { StreamTiming } from "./timing.ts";
+import { sanitizeToolPreviews } from "./tool-previews.ts";
 
 /** Shortest first-to-last-token window, in ms, that reads as a genuine stream rather than one buffered flush. */
 const MIN_STREAM_WINDOW_MS = 250;
@@ -450,14 +451,16 @@ function projectDetails(details: unknown, full: boolean): unknown {
     if (Array.isArray(record.calls)) {
         return {
             calls: (record.calls as Record<string, unknown>[]).map(
-                ({ name, status, path, modelPreview }) => ({
-                    name,
-                    status,
-                    ...(typeof path === "string" ? { path } : {}),
-                    ...(typeof modelPreview === "string" && /^[a-f0-9]{64}$/.test(modelPreview)
-                        ? { modelPreview }
-                        : {}),
-                }),
+                ({ name, status, path, previews }) => {
+                    const cleanPreviews = sanitizeToolPreviews(previews);
+
+                    return {
+                        name,
+                        status,
+                        ...(typeof path === "string" ? { path } : {}),
+                        ...(cleanPreviews.length > 0 ? { previews: cleanPreviews } : {}),
+                    };
+                },
             ),
         };
     }
@@ -510,6 +513,12 @@ function projectDetails(details: unknown, full: boolean): unknown {
                 ...(entry.clipped === true ? { clipped: true } : {}),
             })),
         };
+    }
+
+    const previews = sanitizeToolPreviews(record.previews);
+
+    if (previews.length > 0) {
+        return { previews };
     }
 
     return undefined;

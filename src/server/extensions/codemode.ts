@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sanitizeToolPreviews, type ToolPreviewDescriptor } from "../tool-previews.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { withAbortSignal } from "@earendil-works/chord/context";
 import { type ToolCall } from "@earendil-works/pi-ai";
@@ -74,7 +75,7 @@ type CallRecord = {
     status: "running" | "ok" | "error" | "cancelled";
     path?: string;
     durationMs?: number;
-    modelPreview?: string;
+    previews?: ToolPreviewDescriptor[];
     error?: string;
 };
 type CodemodeDetails = { calls: CallRecord[]; fullOutputPath?: string };
@@ -468,11 +469,12 @@ export default function createCodemode(host: PocketHost, web?: ExtensionWeb) {
                         }
                     }
 
-                    const preview = (result.details as { modelPreview?: unknown } | undefined)
-                        ?.modelPreview;
+                    const previews = sanitizeToolPreviews(
+                        (result.details as { previews?: unknown } | undefined)?.previews,
+                    );
 
-                    if (typeof preview === "string" && /^[a-f0-9]{64}$/.test(preview)) {
-                        record.modelPreview = preview;
+                    if (previews.length > 0) {
+                        record.previews = previews;
                     }
 
                     record.status = "ok";

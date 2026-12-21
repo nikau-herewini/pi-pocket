@@ -8,8 +8,7 @@ import { browserAvailable, setBrowserOpen } from "./browser.js";
 import { argsText, describeCall, describersRevision } from "./calls.js";
 import { jumpToHistoricalEntry } from "./chat.js";
 import { DiffBlock } from "./diff.js";
-import { modelPreviewIds } from "./model-preview-data.js";
-import { ModelPreviewAction } from "./model-preview.js";
+import { onToolPreviews, toolPreviewOf, toolPreviewsOf } from "./tool-previews.js";
 import { fromServer } from "./seen.js";
 import { Highlighted, InlineArtifact } from "./rich.js";
 import { SurfaceCard } from "./surfaces.js";
@@ -1006,8 +1005,31 @@ function ToolStep({
         status === "done" && !result?.isError && agyViewer()
             ? agyRunOfCall(call, resultText)
             : undefined;
-    const previews =
-        conversationId != null ? modelPreviewIds(call.name, full?.result ?? result) : [];
+    const [, setPreviewRev] = useState(0);
+
+    useEffect(() => onToolPreviews(() => setPreviewRev((n) => n + 1)), []);
+
+    const rawPreviews =
+        conversationId != null ? toolPreviewsOf(call.name, full?.result ?? result) : [];
+    const previews = [];
+
+    for (const item of rawPreviews) {
+        const handler = toolPreviewOf(item.kind);
+
+        if (handler !== undefined) {
+            previews.push({ item, handler });
+        }
+    }
+
+    const unlabeledTotals = new Map();
+
+    for (const { item } of previews) {
+        if (item.label === undefined) {
+            unlabeledTotals.set(item.kind, (unlabeledTotals.get(item.kind) ?? 0) + 1);
+        }
+    }
+
+    const unlabeledSeen = new Map();
     const extras =
         imagesUnder || artifact || watch || lesson || answers || agyRun || previews.length > 0;
 
@@ -1070,15 +1092,42 @@ function ToolStep({
             extras &&
             html`<div class="step-extras" data-part="step-detail">
                 ${answers && html`<${AskAnswers} answers=${answers} />`}
-                ${previews.map(
-                    (id, index) => html`<${ModelPreviewAction}
-                        key=${`${conversationId}:${id}`}
-                        conversationId=${conversationId}
-                        id=${id}
-                        index=${index}
-                        count=${previews.length}
-                    />`,
-                )}
+                ${previews.map(({ item, handler }) => {
+                    let text = item.label;
+
+                    if (text === undefined) {
+                        const total = unlabeledTotals.get(item.kind) ?? 1;
+                        const n = (unlabeledSeen.get(item.kind) ?? 0) + 1;
+
+                        unlabeledSeen.set(item.kind, n);
+                        text = total === 1 ? handler.label : `${handler.label} ${n}`;
+                    }
+
+                    return html`<button
+                        key=${`${conversationId}:${item.kind}:${item.id}`}
+                        type="button"
+                        class="artifact-link ext-tool-preview"
+                        data-module=${handler.module}
+                        data-preview-kind=${item.kind}
+                        onClick=${() =>
+                            handler.open(
+                                Object.freeze({
+                                    kind: item.kind,
+                                    id: item.id,
+                                    ...(item.label !== undefined ? { label: item.label } : {}),
+                                    conversationId,
+                                    callId: call.id,
+                                    toolName: call.name,
+                                }),
+                            )}
+                    >
+                        ${
+                            handler.iconPath !== undefined &&
+                            html`<${Icon} path=${handler.iconPath} size=${12} />`
+                        }
+                        ${text}
+                    </button>`;
+                })}
                 ${
                     lesson &&
                     html`<${LessonCall} lessonId=${lesson} conversationId=${conversationId} />`

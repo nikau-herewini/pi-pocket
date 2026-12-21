@@ -11,7 +11,6 @@ import { defang, quoted } from "../fence.ts";
 import type { ModelRequestShaper, PocketHost } from "../host.ts";
 import type { InboxDelivery } from "../inbox.ts";
 import { readJobSupervision } from "../job-supervision.ts";
-import { publishModelPreview } from "../model-previews.ts";
 import { modelInfo, resolveModel, THINKING_LEVELS } from "../models.ts";
 import { pendingApprovalsFor } from "../pending-approvals.ts";
 import { createPublicFetch } from "../public-fetch.ts";
@@ -48,7 +47,6 @@ export function createPocketHost(
         pendingApprovals: pendingApprovalsFor(app),
         agentDir: getAgentDir(),
         dataDir: app.dataDir,
-        publishModelPreview: (id, bytes) => publishModelPreview(app.dataDir, id, bytes),
         pocketVersion: pocketVersion(),
         runtimeFacts: () => app.runtimeFacts(),
         modelInfo: (spec) => modelInfo(app.models, spec),

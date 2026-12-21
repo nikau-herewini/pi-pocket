@@ -271,7 +271,7 @@ Each default-exports `(host: PocketHost, web: ExtensionWeb) => Extension | Exten
 `ConfigStore` seeds only new profiles with enabled flags for Agent Teams, Relay, Relay triage, and Run outcomes. The loader retains legacy defaults for absent flags in existing profiles. Agent Teams (`agent-teams.ts`) owns the strict delegation tool list and supplies the lead indicator for `PocketApp.sessions` and the top bar in `web/app.js`.
 
 `run-outcomes.ts` supplies a label only with a selected classifier for `alerts.ts`, PiP follow reports (`pip.ts`), linked-session parent reports (`linked-sessions.ts`), and subagent parent reports (`extensions/subagents.ts`). Subagent reporters use the internal optional `host.classifyRunOutcome` facade to share core redaction and answer identity. `classifier-activity.ts` records outcomes of built-in classifier calls at their deadlines. `classifier-hub.ts` starts that collector and exposes the owner-only `GET /api/x/classifier-hub/activity` route and the sheet in `classifier-hub/`.
-`src/server/model-previews.ts` stores and checks private GLBs published by extensions; `http/api.ts` checks session access before serving them.
+`src/server/tool-previews.ts` and `web/tool-previews.js` validate `details.previews` descriptors so browser modules can register format-specific tool-result previews via `pocket.toolPreview`.
 
 ## Web: `web/` (Preact and htm, no build)
 

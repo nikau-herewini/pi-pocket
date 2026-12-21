@@ -542,6 +542,16 @@ Since 0.19.0 · Experimental
 
 Adds an action under Pi's answers, before More. Its `run` gets the answer, or its sheet gets it as the prop `reply`. See [`ReplyActionSpec`](#replyactionspec) and [`Reply`](#reply). The actions show under each finished answer, as the app's own (Discuss, Pin, Copy) do.
 
+### `toolPreview`
+
+```ts
+toolPreview(spec: ToolPreviewSpec): Added<ToolPreviewSpec>;
+```
+
+Since 0.36.8 · Experimental
+
+Registers a preview action for tool results (direct or nested inside `codemode`) whose `details.previews` array contains an entry `{ kind, id, label? }` matching `spec.kind`. Its `run` receives the preview context `{ kind, id, label?, conversationId, callId, toolName }`, or its `sheet` receives it as the prop `preview`. When two modules claim the same `kind`, the one earlier in the server's order of modules wins.
+
 ### `sessionChips`
 
 ```ts
@@ -1057,6 +1067,39 @@ type ReplyActionSpec = (
 ```
 
 Since 0.19.0 · Experimental
+
+### `ToolPreview`
+
+```ts
+interface ToolPreview {
+    readonly kind: string;
+    readonly id: string;
+    readonly label?: string;
+    readonly conversationId: ConversationId;
+    readonly callId: string;
+    readonly toolName: string;
+}
+```
+
+Since 0.36.8 · Experimental
+
+One tool-result preview item declared in `details.previews` and passed to a `pocket.toolPreview` handler.
+
+### `ToolPreviewSpec`
+
+```ts
+type ToolPreviewSpec = (
+    { run: (preview: ToolPreview) => unknown; sheet?: never } | { sheet: string; run?: never }
+) & {
+    id: string;
+    kind: string;
+    label: string;
+    icon?: string;
+    iconPath?: string;
+};
+```
+
+Since 0.36.8 · Experimental
 
 An action under Pi's answers: its `label`, an icon before it when you give one, and `run` or `sheet`. `run` gets the answer. The sheet gets it as the prop `reply`. When `run` throws or rejects, a notice says so.
 

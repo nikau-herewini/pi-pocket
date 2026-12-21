@@ -21,6 +21,7 @@ import { jumpToEntry } from "./chat.js";
 import { modulePresentationMode, setPresentationMode } from "./entry-presentation.js";
 import { markdownChanged, setFences, setMath } from "./markdown-ext.js";
 import { setSurfaceComponents, surfaceComponentsChanged } from "./surface-registry.js";
+import { setToolPreviews, TOOL_PREVIEW_KIND, toolPreviewsChanged } from "./tool-previews.js";
 import { leaveSafeMode, onSafeModeEnd, safeMode } from "./safe-mode.js";
 import {
     api,
@@ -86,6 +87,7 @@ const KINDS = [
     "fence",
     "mathInline",
     "surfaceComponent",
+    "toolPreview",
 ];
 const MARKDOWN_KINDS = new Set(["fence", "mathInline"]);
 /** A surface component's type: `x.<module>.<Name>`. */
@@ -148,6 +150,37 @@ setSurfaceComponents((type) => {
             record.adds.surfaceComponent.has(type)
         ) {
             return record.adds.surfaceComponent.get(type);
+        }
+    }
+
+    return undefined;
+});
+
+setToolPreviews((previewKind) => {
+    for (const module of order) {
+        const record = modules.get(module);
+
+        if (!liveRecord(record)) {
+            continue;
+        }
+
+        for (const spec of record.adds.toolPreview.values()) {
+            if (spec.kind === previewKind) {
+                return {
+                    module: record.module,
+                    id: spec.id,
+                    kind: spec.kind,
+                    label: spec.label,
+                    iconPath:
+                        spec.icon !== undefined || spec.iconPath !== undefined
+                            ? pathOf(spec)
+                            : undefined,
+                    open: (preview) =>
+                        spec.sheet === undefined
+                            ? activate(record, spec, preview)
+                            : activate(record, spec, { preview }),
+                };
+            }
         }
     }
 
@@ -628,6 +661,7 @@ function unload(record) {
 function teardown(record) {
     const hadMarkdown = record.adds.fence.size > 0 || record.adds.mathInline.size > 0;
     const hadSurfaces = record.adds.surfaceComponent.size > 0;
+    const hadToolPreviews = record.adds.toolPreview.size > 0;
     const hadChips = record.adds.sessionChips.size > 0;
     const hadWords = record.adds.sessionSearch.size > 0;
 
@@ -641,6 +675,10 @@ function teardown(record) {
 
     if (hadSurfaces) {
         surfaceComponentsChanged();
+    }
+
+    if (hadToolPreviews) {
+        toolPreviewsChanged();
     }
 
     if (hadChips) {
@@ -907,6 +945,19 @@ function check(kind, spec, module) {
         throw new Error(`${name} ${spec.id}: it does run or sheet, which get the answer`);
     }
 
+    // A tool-result preview matches `details.previews[].kind` and gets `{ kind, id, label?, conversationId, callId, toolName }`.
+    if (kind === "toolPreview") {
+        if (typeof spec.kind !== "string" || !TOOL_PREVIEW_KIND.test(spec.kind)) {
+            throw new Error(
+                `${name} ${spec.id}: kind must be 1 to 64 lowercase letters, digits, dots, hyphens, or underscores`,
+            );
+        }
+
+        if (spec.run === undefined && spec.sheet === undefined) {
+            throw new Error(`${name} ${spec.id}: it does run or sheet, which get the preview`);
+        }
+    }
+
     // An action on sessions gets their ids: its run as an argument, its sheet as `sessions`.
     if (kind === "sessionAction" && spec.run === undefined && spec.sheet === undefined) {
         throw new Error(`${name} ${spec.id}: it does run or sheet, which get the sessions`);
@@ -1027,6 +1078,10 @@ function pocketFor(record) {
                     surfaceComponentsChanged();
                 }
 
+                if (kind === "toolPreview") {
+                    toolPreviewsChanged();
+                }
+
                 if (kind === "sessionChips") {
                     chipsRev++;
                 }
@@ -1070,6 +1125,10 @@ function pocketFor(record) {
                     surfaceComponentsChanged();
                 }
 
+                if (kind === "toolPreview") {
+                    toolPreviewsChanged();
+                }
+
                 if (kind === "sessionChips") {
                     chipsRev++;
                 }
@@ -1092,6 +1151,10 @@ function pocketFor(record) {
 
                     if (kind === "surfaceComponent") {
                         surfaceComponentsChanged();
+                    }
+
+                    if (kind === "toolPreview") {
+                        toolPreviewsChanged();
                     }
 
                     if (kind === "sessionChips") {
@@ -1404,6 +1467,7 @@ function pocketFor(record) {
         topbar: (spec) => add("topbar", spec),
         composerButton: (spec) => add("composerButton", spec),
         replyAction: (spec) => add("replyAction", spec),
+        toolPreview: (spec) => add("toolPreview", spec),
         sessionChips: (spec) => add("sessionChips", spec),
         sessionAction: (spec) => add("sessionAction", spec),
         sessionFilter: (spec) => add("sessionFilter", spec),
@@ -2273,6 +2337,7 @@ export function moduleEntryPoints(moduleName) {
             ["topbar", "Top bar"],
             ["composerButton", "Message box"],
             ["replyAction", "Reply actions"],
+            ["toolPreview", "Tool previews"],
             ["sessionFilter", "Session list"],
             ["sessionAction", "Session menu"],
             ["sessionChips", "Session list"],
