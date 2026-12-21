@@ -104,6 +104,8 @@ export const PAGES = {
         "ComposerButtonSpec",
         "Reply",
         "ReplyActionSpec",
+        "ToolPreview",
+        "ToolPreviewSpec",
         "SessionInfo",
         "SessionChip",
         "SessionChipsSpec",

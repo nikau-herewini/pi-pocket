@@ -706,8 +706,6 @@ export interface PocketHost {
     readonly pendingApprovals: PendingApprovalsApi;
     readonly agentDir: string;
     readonly dataDir: string;
-    /** Publish a self-contained GLB for readers of this conversation. Returns its content ID. */
-    publishModelPreview?(conversationId: ConversationId, model: Uint8Array): Promise<string>;
     /** The running server's Pi Pocket package version, not the extension API level. */
     readonly pocketVersion: string;
     /** Fresh on-demand runtime facts line (boot time, build vs HEAD restart state, host load, heavy jobs). */

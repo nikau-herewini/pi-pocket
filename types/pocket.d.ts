@@ -202,12 +202,6 @@ export interface Host {
      */
     readonly dataDir: string;
     /**
-     * Publish a self-contained GLB for readers of this conversation. Returns its content ID.
-     * @since 0.29.0
-     * @experimental
-     */
-    publishModelPreview?(conversationId: ConversationId, model: Uint8Array): Promise<string>;
-    /**
      * The running server's Pi Pocket package version, not the extension API level.
      * @since 0.16.0
      */
@@ -2568,6 +2562,47 @@ export type ReplyActionSpec = (
     };
 
 /**
+ * A tool-result preview item passed to `pocket.toolPreview`'s `run` callback, or to its sheet as the prop `preview`.
+ * @since 0.36.8
+ * @experimental
+ */
+export interface ToolPreview {
+    /** Preview type declared in `details.previews[].kind`. */
+    readonly kind: string;
+    /** Opaque preview reference declared in `details.previews[].id`. */
+    readonly id: string;
+    /** Optional label override declared in `details.previews[].label`. */
+    readonly label?: string;
+    /** The conversation containing the tool result. */
+    readonly conversationId: ConversationId;
+    /** The tool call id in the transcript. */
+    readonly callId: string;
+    /** The tool name (e.g. `"codemode"` or a module tool). */
+    readonly toolName: string;
+}
+
+/**
+ * A preview action for tool results declaring `details.previews` with a matching `kind`.
+ * `run` gets the preview; a sheet gets it as the prop `preview`.
+ * @since 0.36.8
+ * @experimental
+ */
+export type ToolPreviewSpec = (
+    { run: (preview: ToolPreview) => unknown; sheet?: never } | { sheet: string; run?: never }
+) & {
+    /** The preview handler's id in the module. */
+    id: string;
+    /** The preview kind claimed by this handler (`^[a-z0-9][a-z0-9._-]{0,63}$`). */
+    kind: string;
+    /** Default button label when the preview descriptor omits `label`. */
+    label: string;
+    /** The name of one of the app's icons, before the words. */
+    icon?: string;
+    /** An icon of your own: a stroked path in a 24 × 24 box. */
+    iconPath?: string;
+};
+
+/**
  * A session as the session list's extension points get it.
  * @since 0.20.0
  * @experimental
@@ -3666,6 +3701,12 @@ export interface Pocket {
      * @experimental
      */
     replyAction(spec: ReplyActionSpec): Added<ReplyActionSpec>;
+    /**
+     * Registers a preview action for tool results whose `details.previews` include a matching `kind`.
+     * @since 0.36.8
+     * @experimental
+     */
+    toolPreview(spec: ToolPreviewSpec): Added<ToolPreviewSpec>;
     /**
      * Adds chips under the titles of rows in the session list.
      * @since 0.20.0

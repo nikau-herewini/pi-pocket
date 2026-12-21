@@ -110,15 +110,17 @@ test("a script calls tools, gets their text, and returns a value", async () => {
     assert.match(result.text, /\["echo:hi","ran ls ✓"\]/);
 });
 
-test("only successful nested tools can attach model preview IDs", async () => {
-    const modelPreview = "a".repeat(64);
+test("only successful nested tools can attach preview descriptors", async () => {
+    const preview = { kind: "glb", id: "a".repeat(64), label: "View mesh" };
     const model = defineTool({
         name: "make_model",
-        description: "Return a test model preview",
+        description: "Return a test tool preview",
         parameters: obj({ outcome: str() }),
         execute: async ({ outcome }) => ({
             output: [{ type: "text", text: "done" }],
-            details: { modelPreview: outcome === "invalid" ? "invalid" : modelPreview },
+            details: {
+                previews: outcome === "invalid" ? [{ kind: "BAD KIND", id: "../x" }] : [preview],
+            },
             isError: outcome === "error",
         }),
     });
@@ -126,17 +128,19 @@ test("only successful nested tools can attach model preview IDs", async () => {
         fakeApi([model]),
         `await tools.make_model({ outcome: "ok" }); await tools.make_model({ outcome: "invalid" }); try { await tools.make_model({ outcome: "error" }); } catch {}`,
     );
-    const { calls } = result.details as { calls: { status: string; modelPreview?: string }[] };
+    const { calls } = result.details as {
+        calls: { status: string; previews?: { kind: string; id: string; label?: string }[] }[];
+    };
 
     assert.deepEqual(
-        calls.map((call) => [call.status, call.modelPreview]),
+        calls.map((call) => [call.status, call.previews]),
         [
-            ["ok", modelPreview],
+            ["ok", [preview]],
             ["ok", undefined],
             ["error", undefined],
         ],
     );
-    assert.ok(!result.text.includes(modelPreview));
+    assert.ok(!result.text.includes(preview.id));
 });
 
 test("nested calls are checked like direct ones: hooks that rewrite or block, and hooks that fail", async () => {
